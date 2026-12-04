@@ -245,7 +245,7 @@
 
   /* ---------- Bố cục cây ---------- */
   var FW = 120, FP = 3, SG = 14, LG = 56, PAD = 20;
-  var tv = { k: 1, sx: 0, sy: 0 }, tvFit = true, tsize = null, tpos = {}, pendingCenter = null;
+  var tv = { k: 1, sx: 0, sy: 0 }, tvFit = true, tvManual = false, tvDev = null, tvStates = {}, tvLast = null, tvRO = null, tvRaf = 0, tsize = null, tpos = {}, pendingCenter = null;
   var pctx = null, dctx = null, rctx = null, pDeadFlag = false, pwCb = null;
 
   function frameRows(h) {
@@ -385,7 +385,9 @@
     html += '</div>';
     $('#view').innerHTML = html;
     if (pendingCenter) { centerOn(pendingCenter); pendingCenter = null; tvFit = false; }
-    else if (tvFit) { fitTree(); tvFit = false; } else applyTv();
+    else if (tvFit) { autoFit(); tvFit = false; tvManual = false; }
+    else if (tvDev && tvDev !== devClass()) switchClass();
+    else applyTv();
     bindTree();
   }
 
@@ -395,23 +397,46 @@
     var s = $('#tsizer'), w = $('#tworld'); if (!s || !w || !tsize) return;
     s.style.width = Math.round(tsize.w * k) + 'px'; s.style.height = Math.round(tsize.h * k) + 'px';
     w.style.transform = 'scale(' + k + ')';
+    var vp = $('#tvp'); // cây thấp hơn khung thì căn giữa theo chiều dọc
+    if (vp) s.style.marginTop = Math.max(0, Math.round((vp.clientHeight - tsize.h * k) / 2)) + 'px';
   }
   function saveScroll() { var vp = $('#tvp'); if (vp) { tv.sx = vp.scrollLeft; tv.sy = vp.scrollTop; } }
   function applyTv() {
     var vp = $('#tvp'); if (!vp) return;
     setK(tv.k); vp.scrollLeft = tv.sx; vp.scrollTop = tv.sy; saveScroll();
   }
-  // full=true (nút ⤢ / phím 0): vừa khung, chữ không nhỏ hơn 60%. Mặc định khi mở: ưu tiên dễ đọc, chữ không nhỏ hơn 80%, không phóng quá 100%.
-  function fitTree(full) {
-    var vp = $('#tvp'); if (!vp || !tsize) return;
-    var vw = vp.clientWidth, k;
-    if (full === true) k = Math.min(vw >= 820 ? 1.6 : 1, Math.max(0.6, vw / tsize.w));
-    else k = Math.min(1, Math.max(0.8, vw / tsize.w));
+  // Auto Fit: tính theo khung nhìn thực tế và kích thước cả cây đang hiển thị (sau thu gọn / mở rộng).
+  // Cây nhỏ thì phóng to (tối đa 1.6 điện thoại/tablet, 2.0 máy tính); cây rộng thì thu nhỏ nhưng không quá mức đọc được.
+  var TV_LIM = { m: [0.75, 1.6], t: [0.7, 1.6], d: [0.6, 2.0] };
+  function devClass() { var w = window.innerWidth; return w < 600 ? 'm' : w < 1024 ? 't' : 'd'; }
+  function autoFit() {
+    var vp = $('#tvp'), s = $('#tsizer'); if (!vp || !s || !tsize) return;
+    var vw = vp.clientWidth, vh = vp.clientHeight; if (!vw || !vh) return;
+    var pad = 16, L = TV_LIM[devClass()];
+    var k = Math.min((vw - 2 * pad) / Math.max(tsize.w, 1), (vh - 2 * pad) / Math.max(tsize.h, 1));
+    k = Math.min(L[1], Math.max(L[0], isFinite(k) ? k : 1));
     setK(k);
     var root = rootById(state.troot), rp = root && tpos[root.personId];
-    var s = $('#tsizer');
     vp.scrollLeft = rp && s.offsetWidth > vw ? Math.max(0, rp.cx * k - vw / 2) : 0; // cây rộng: đưa tổ tiên gốc vào giữa
     vp.scrollTop = 0; saveScroll();
+    tvDev = devClass(); tvLast = { w: vw, h: vh };
+  }
+  function fitAuto() { tvManual = false; autoFit(); }
+  // đổi nhóm màn hình (xoay, đổi cỡ cửa sổ): dùng trạng thái riêng của nhóm đích, chưa có thì Auto Fit
+  function switchClass() {
+    var vp = $('#tvp'); if (!vp) return;
+    tvStates[tvDev] = tvManual ? { k: tv.k, sx: tv.sx, sy: tv.sy } : null;
+    var dev = devClass(), st = tvStates[dev];
+    tvDev = dev;
+    if (st) { tvManual = true; setK(st.k); vp.scrollLeft = st.sx; vp.scrollTop = st.sy; saveScroll(); tvLast = { w: vp.clientWidth, h: vp.clientHeight }; }
+    else { tvManual = false; autoFit(); }
+  }
+  function onTvResize() {
+    var vp = $('#tvp'); if (!vp) return;
+    var w = vp.clientWidth, h = vp.clientHeight;
+    if (tvLast && tvLast.w === w && tvLast.h === h) return;
+    if (tvDev && tvDev !== devClass()) { switchClass(); return; }
+    if (!tvManual) autoFit(); else { setK(tv.k); tvLast = { w: w, h: h }; }
   }
   function worldAt(ax, ay) {
     var vp = $('#tvp'), s = $('#tsizer');
@@ -420,6 +445,7 @@
   // đổi tỉ lệ nhưng giữ điểm (wx, wy) của cây ở đúng chỗ (ax, ay) trên màn hình
   function zoomTo(k, ax, ay, wx, wy) {
     var vp = $('#tvp'), s = $('#tsizer'); if (!vp || !s) return;
+    tvManual = true;
     setK(Math.max(0.3, Math.min(3, k)));
     vp.scrollLeft = s.offsetLeft + wx * tv.k - ax; vp.scrollTop = s.offsetTop + wy * tv.k - ay; saveScroll();
   }
@@ -434,17 +460,24 @@
     for (var i = 0; i < els.length; i++) if (els[i].dataset.pid === pid) { el = els[i]; break; }
     if (!el) return;
     var pf = el.parentNode, cx = pf.offsetLeft + FW / 2, cy = pf.offsetTop + pf.offsetHeight / 2;
+    tvManual = true;
     setK(Math.max(tv.k, 0.8));
-    vp.scrollLeft = s.offsetLeft + cx * tv.k - vp.clientWidth / 2; vp.scrollTop = cy * tv.k - vp.clientHeight / 2; saveScroll();
+    vp.scrollLeft = s.offsetLeft + cx * tv.k - vp.clientWidth / 2; vp.scrollTop = s.offsetTop + cy * tv.k - vp.clientHeight / 2; saveScroll();
   }
   function nodeScreen(pos) {
     var vp = $('#tvp'), s = $('#tsizer'); if (!vp || !s || !pos) return null;
-    return { x: s.offsetLeft + pos.cx * tv.k - vp.scrollLeft, y: pos.y * tv.k - vp.scrollTop };
+    return { x: s.offsetLeft + pos.cx * tv.k - vp.scrollLeft, y: s.offsetTop + pos.y * tv.k - vp.scrollTop };
   }
 
   function bindTree() {
     var vp = $('#tvp'); if (!vp) return;
     vp.addEventListener('scroll', saveScroll, { passive: true });
+    if (tvRO) tvRO.disconnect();
+    if (window.ResizeObserver) {
+      tvRO = new ResizeObserver(function () { if (tvRaf) return; tvRaf = requestAnimationFrame(function () { tvRaf = 0; onTvResize(); }); });
+      tvRO.observe(vp);
+    }
+    if (!tvLast) tvLast = { w: vp.clientWidth, h: vp.clientHeight };
     // chạm: chọn người / thu gọn (click không phát sinh khi người dùng đang vuốt cuộn)
     vp.addEventListener('click', function (e) {
       var tg = e.target.closest('[data-tog]');
@@ -480,6 +513,7 @@
   /* --- thu gọn / mở rộng --- */
   function toggleNode(hid) {
     var before = nodeScreen(tpos[hid]);
+    if (!tvManual) tvFit = true; // Auto: tính lại zoom và căn giữa theo các khung còn hiển thị
     if (state.collapsed[hid]) delete state.collapsed[hid];
     else {
       state.collapsed[hid] = 1;
@@ -488,7 +522,7 @@
     renderTree();
     // giữ nguyên vị trí khung vừa bấm trên màn hình
     var after = nodeScreen(tpos[hid]), vp = $('#tvp');
-    if (before && after && vp) { vp.scrollLeft += after.x - before.x; vp.scrollTop += after.y - before.y; saveScroll(); }
+    if (tvManual && before && after && vp) { vp.scrollLeft += after.x - before.x; vp.scrollTop += after.y - before.y; saveScroll(); }
   }
   function applyLevel(v) {
     var root = rootById(state.troot); if (!root) return;
@@ -846,7 +880,7 @@
     updateStatus();
     ({ tree: renderTree, gio: renderGio, settings: renderSettings })[state.tab]();
   }
-  function goTab(tab) { state.tab = tab; if (tab === 'tree') tvFit = true; render(); window.scrollTo(0, 0); }
+  function goTab(tab) { state.tab = tab; render(); window.scrollTo(0, 0); }
 
   $('#tabs').addEventListener('click', function (e) {
     var b = e.target.closest('button[data-tab]'); if (b) goTab(b.dataset.tab);
@@ -880,7 +914,7 @@
       case 'tEditRoot': openRootForm(state.troot); break;
       case 'tZoomIn': zoomBy(1.25); break;
       case 'tZoomOut': zoomBy(0.8); break;
-      case 'tFit': fitTree(true); break;
+      case 'tFit': fitAuto(); break;
       case 'tEdit': openPersonForm(state.tsel); break;
       case 'tDeath': openDeathForm(state.tsel); break;
       case 'tSpouse': openPersonForm(null, { kind: 'spouse', of: state.tsel }); break;
@@ -935,7 +969,7 @@
     var t = e.target && e.target.tagName; if (t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return;
     if (e.key === '+' || e.key === '=') { zoomBy(1.2); e.preventDefault(); }
     else if (e.key === '-' || e.key === '_') { zoomBy(1 / 1.2); e.preventDefault(); }
-    else if (e.key === '0') { fitTree(true); e.preventDefault(); }
+    else if (e.key === '0') { fitAuto(); e.preventDefault(); }
   });
 
   window.addEventListener('beforeinstallprompt', function (e) {
