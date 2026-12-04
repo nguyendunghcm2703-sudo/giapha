@@ -119,10 +119,10 @@
           var Y = y || state.today.y;
           if (d <= L.daysInMonth(m, Y)) { var l = L.solarToLunar(d, m, Y); death = { d: l.d, m: l.m, y: y ? l.y : null, leap: !!l.leap }; }
         } else death = { d: d, m: m, y: y, leap: !!dd.leap };
-        if (death) { death.tho = int(dd.tho, 1, 130); death.duong = int(dd.duong, 1, 130); }
       }
       if (death) { // ngày giỗ riêng (tuỳ chọn): gia đình giỗ khác ngày liền trước ngày mất
         var src = x.death || {}, gd = int(src.gd, 1, 30), gm = int(src.gm, 1, 12);
+        death.tho = int(src.tho, 1, 130); death.duong = int(src.duong, 1, 130); // tuổi thọ giữ cả khi chưa biết ngày mất
         if (gd && gm) { death.gd = gd; death.gm = gm; death.gleap = !!src.gleap; }
       }
       return {
