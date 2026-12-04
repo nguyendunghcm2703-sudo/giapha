@@ -313,3 +313,20 @@ body:not(.locked) { background: var(--bg) var(--pat); }
 .tree-fabs button:active { transform: scale(.94); box-shadow: 0 1px 3px rgba(0, 0, 0, .35); }
 .pf { transition: box-shadow .15s; }
 .pf:hover { box-shadow: 0 3px 10px rgba(0, 0, 0, .5); }
+
+/* ---- Tab Giỗ: đầu trang theo nhánh, người theo dõi, xem tất cả ---- */
+.gio-head { text-align: center; padding: 12px 14px; }
+.gio-head .gh-t { font-family: var(--serif); font-size: 1.05rem; color: #741719; }
+.gio-head .gh-s { font-size: .86rem; color: var(--muted); margin-top: 2px; }
+.gio-head .gh-c { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 10px; }
+.gio-sec { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 2px 8px; }
+.gio-sec h2 { margin: 0; font-size: .98rem; font-family: var(--serif); color: #741719; }
+.gio-pick { flex: none; height: 36px; padding: 0 14px; background: linear-gradient(#8F2022, #741719); color: #F3D98E; border: 1px solid #D6AE52; border-radius: 999px; font-size: .86rem; }
+.gio-mine .row { border-left: 3px solid #D6AE52; }
+.gio-all { display: flex; align-items: center; justify-content: space-between; width: 100%; margin: 16px 0 8px; height: 44px; padding: 0 16px; border-radius: 12px; border: 1px dashed #D6AE52; background: transparent; color: #741719; font-family: var(--serif); font-size: .95rem; }
+.wlist { max-height: 46vh; overflow-y: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; }
+.wrow { display: flex; align-items: center; gap: 10px; padding: 11px 12px; border-top: 1px solid var(--line); }
+.wrow:first-child { border-top: 0; }
+.wrow input { width: 20px; height: 20px; flex: none; accent-color: #741719; }
+.wrow small { color: var(--muted); font-weight: 400; }
+#wq { width: 100%; height: 40px; margin-top: 10px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(214, 174, 82, .6); background: #FAF6ED; color: #34241F; }

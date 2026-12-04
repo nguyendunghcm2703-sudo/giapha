@@ -53,14 +53,15 @@
   }
   function deathLunar(p) {
     var dd = p.dead && p.death; if (!dd) return null;
-    return { d: dd.d || null, m: dd.m || null, y: dd.y || null, leap: !!dd.leap, tho: dd.tho || null, duong: dd.duong || null };
+    return { d: dd.d || null, m: dd.m || null, y: dd.y || null, leap: !!dd.leap, tho: dd.tho || null, duong: dd.duong || null, gd: dd.gd || null, gm: dd.gm || null, gleap: !!dd.gleap };
   }
   // Lần giỗ gần nhất (từ hôm nay trở đi): { date (dương), dd (số ngày còn lại), n (giỗ lần thứ n) }
   function gioNext(dl, from) {
     var ly0 = L.solarToLunar(from.d, from.m, from.y).y, best = null;
     for (var ly = Math.max(ly0 - 1, dl.y ? dl.y + 1 : 0); ly <= ly0 + 2; ly++) {
-      var r = resolveLunar(dl.d, dl.m, ly, dl.leap); if (!r) continue;
-      var g = L.addDays(r, -1), dd = L.diff(from, g);
+      var own = !!(dl.gd && dl.gm); // có ngày giỗ riêng thì dùng đúng ngày đó, không tự suy từ ngày mất
+      var r = own ? resolveLunar(dl.gd, dl.gm, ly, dl.gleap) : (dl.d ? resolveLunar(dl.d, dl.m, ly, dl.leap) : null); if (!r) continue;
+      var g = own ? r : L.addDays(r, -1), dd = L.diff(from, g);
       if (dd >= 0 && (!best || dd < best.dd)) best = { date: g, dd: dd, n: dl.y ? ly - dl.y : null };
     }
     return best;
@@ -119,6 +120,10 @@
           if (d <= L.daysInMonth(m, Y)) { var l = L.solarToLunar(d, m, Y); death = { d: l.d, m: l.m, y: y ? l.y : null, leap: !!l.leap }; }
         } else death = { d: d, m: m, y: y, leap: !!dd.leap };
         if (death) { death.tho = int(dd.tho, 1, 130); death.duong = int(dd.duong, 1, 130); }
+      }
+      if (death) { // ngày giỗ riêng (tuỳ chọn): gia đình giỗ khác ngày liền trước ngày mất
+        var src = x.death || {}, gd = int(src.gd, 1, 30), gm = int(src.gm, 1, 12);
+        if (gd && gm) { death.gd = gd; death.gm = gm; death.gleap = !!src.gleap; }
       }
       return {
         id: x.id, name: str(x.name, 60), sex: x.sex === 'f' ? 'f' : 'm', note: str(x.note, 60),
@@ -326,8 +331,6 @@
       if (!dl.d) a.push('đã mất' + (dl.y ? ' năm ' + dl.y : '') + ', chưa rõ ngày');
       else {
         a.push('mất ' + lunTxt(dl) + (dl.y ? ' ' + dl.y : ''));
-        var g = gioNext(dl, state.today);
-        if (g) { var gl = lunarOf(g.date); a.push('giỗ ' + lunTxt(gl)); }
       }
     }
     return a.join(' · ');
@@ -558,30 +561,75 @@
   }
 
   /* ---------- Tab Giỗ ---------- */
-  function renderGio() {
-    var t = state.today, out = [];
-    state.tree.people.forEach(function (p) {
-      var dl = deathLunar(p); if (!dl || !dl.d) return;
-      var g = gioNext(dl, t); if (!g) return;
+  // Danh sách theo dõi: lưu trên máy này, theo từng nhánh (không đụng tới dữ liệu gia phả)
+  var KEY_WATCH = 'gp_watch_v1';
+  function watchOf(rid) { var m = LS.get(KEY_WATCH, {}); return m && Array.isArray(m[rid]) ? m[rid] : []; }
+  function setWatch(rid, ids) { var m = LS.get(KEY_WATCH, {}); if (!m || typeof m !== 'object') m = {}; m[rid] = ids; LS.set(KEY_WATCH, m); }
+  function branchDead(cur) {
+    var seen = {}, out = [];
+    collect(cur.personId, []).forEach(function (id) { if (seen[id]) return; seen[id] = 1; var p = personById(id); if (p && p.dead) out.push(p); });
+    return out;
+  }
+  function gioRow(o) {
+    var gl = lunarOf(o.g.date), dw = DOW[L.dow(o.g.date.d, o.g.date.m, o.g.date.y)];
+    var r = o.root.root, gen = r ? r.gen + o.root.depth : null;
+    var left = o.g.dd === 0 ? 'Hôm nay' : o.g.dd === 1 ? 'Ngày mai' : 'còn ' + o.g.dd + ' ngày';
+    return '<li><button class="row' + (o.g.dd === 0 ? ' today' : '') + '" data-act="reveal" data-id="' + esc(o.p.id) + '"><span class="ico">' + LOTUS + '</span><span class="row-body">' +
+      '<span class="row-name">' + esc(o.p.name) + (o.g.n && o.g.n >= 1 ? '<span class="badge">Giỗ lần thứ ' + o.g.n + '</span>' : '') + '</span>' +
+      (o.dl.d ? '<span class="row-sub" style="display:block">Mất ' + esc(lunTxt(o.dl)) + (o.dl.y ? ' năm ' + o.dl.y : '') + '</span>' : '') +
+      (ageTxt(o.dl) ? '<span class="row-sub" style="display:block">' + esc(ageTxt(o.dl).charAt(0).toUpperCase() + ageTxt(o.dl).slice(1)) + '</span>' : '') +
+      '<span class="row-sub" style="display:block">Giỗ ' + esc(lunTxt(gl)) + ' · ' + esc(dw) + ' ' + pad(o.g.date.d) + '/' + pad(o.g.date.m) + '/' + o.g.date.y + '</span>' +
+      (gen ? '<span class="row-sub" style="display:block">' + esc(descOf(r, gen)) + '</span>' : '') +
+      '</span><span class="row-right"><b>' + left + '</b></span></button></li>';
+  }
+  function gioItems(cur) {
+    var out = [];
+    branchDead(cur).forEach(function (p) {
+      var dl = deathLunar(p); if (!dl || !(dl.d || (dl.gd && dl.gm))) return;
+      var g = gioNext(dl, state.today); if (!g) return;
       out.push({ p: p, dl: dl, g: g, root: rootDepth(p) });
     });
     out.sort(function (a, b) { return a.g.dd - b.g.dd || a.p.name.localeCompare(b.p.name, 'vi'); });
-    var html = '<p class="sect">Ngày giỗ tính theo âm lịch, là ngày liền trước ngày mất.</p>';
-    if (!state.loaded) html += '<section class="card"><p class="note" style="margin:0">Đang tải gia phả…</p></section>';
-    else if (!out.length) html += '<section class="card"><p class="note" style="margin:0">Chưa có ai được nhập ngày mất. Chọn một người trên cây, bấm “Ngày mất” (ở chế độ sửa).</p></section>';
-    else html += '<ul class="rows cards">' + out.map(function (o) {
-      var gl = lunarOf(o.g.date), dw = DOW[L.dow(o.g.date.d, o.g.date.m, o.g.date.y)];
-      var r = o.root.root, gen = r ? r.gen + o.root.depth : null;
-      var left = o.g.dd === 0 ? 'Hôm nay' : o.g.dd === 1 ? 'Ngày mai' : 'còn ' + o.g.dd + ' ngày';
-      return '<li><button class="row' + (o.g.dd === 0 ? ' today' : '') + '" data-act="reveal" data-id="' + esc(o.p.id) + '"><span class="ico">' + LOTUS + '</span><span class="row-body">' +
-        '<span class="row-name">' + esc(o.p.name) + (o.g.n && o.g.n >= 1 ? '<span class="badge">Giỗ lần thứ ' + o.g.n + '</span>' : '') + '</span>' +
-        '<span class="row-sub" style="display:block">Mất ' + esc(lunTxt(o.dl)) + (o.dl.y ? ' năm ' + o.dl.y : '') + '</span>' +
-        (ageTxt(o.dl) ? '<span class="row-sub" style="display:block">' + esc(ageTxt(o.dl).charAt(0).toUpperCase() + ageTxt(o.dl).slice(1)) + '</span>' : '') +
-        '<span class="row-sub" style="display:block">Giỗ ' + esc(lunTxt(gl)) + ' · ' + esc(dw) + ' ' + pad(o.g.date.d) + '/' + pad(o.g.date.m) + '/' + o.g.date.y + '</span>' +
-        (gen ? '<span class="row-sub" style="display:block">' + esc(descOf(r, gen)) + '</span>' : '') +
-        '</span><span class="row-right"><b>' + left + '</b></span></button></li>';
-    }).join('') + '</ul>';
+    return out;
+  }
+  function renderGio() {
+    var T = state.tree, cur = rootById(state.troot) || T.roots[0] || null, html = '';
+    if (!state.loaded) { $('#view').innerHTML = '<section class="card"><p class="note" style="margin:0">Đang tải gia phả…</p></section>'; return; }
+    if (!cur) { $('#view').innerHTML = '<section class="card"><p class="note" style="margin:0">Chưa có nhánh nào. Thêm gốc ở tab Dòng họ trước.</p></section>'; return; }
+    var rp = personById(cur.personId);
+    html += '<section class="card gio-head"><div class="gh-t">Nhánh: <b>' + esc(cur.name) + '</b></div>' +
+      '<div class="gh-s">Cây gia phả: ' + esc(rp ? rp.name : '') + ' (đời ' + cur.gen + ')' + (cur.clan || cur.branch ? ' · ' + esc([cur.clan, cur.branch].filter(Boolean).join(' ')) : '') + '</div>' +
+      (T.roots.length > 1 ? '<div class="gh-c">' + T.roots.map(function (r) { return '<button class="fchip" data-act="gBranch" data-id="' + esc(r.id) + '" aria-pressed="' + (r.id === cur.id) + '">' + esc(r.name) + '</button>'; }).join('') + '</div>' : '') +
+      '</section>';
+    var items = gioItems(cur), w = watchOf(cur.id), mine = items.filter(function (o) { return w.indexOf(o.p.id) >= 0; });
+    html += '<div class="gio-sec"><h2>Ngày giỗ của những người bạn quan tâm</h2><button class="btn gio-pick" data-act="gWatch">Chọn người theo dõi</button></div>';
+    if (mine.length) html += '<ul class="rows cards gio-mine">' + mine.map(gioRow).join('') + '</ul>';
+    else html += '<section class="card"><p class="note" style="margin:0">' + (w.length ? 'Những người bạn chọn chưa có ngày giỗ.' : 'Bạn chưa chọn ai. Bấm “Chọn người theo dõi” để ưu tiên hiển thị ngày giỗ của những người bạn quan tâm.') + '</p></section>';
+    html += '<button class="gio-all" data-act="gAll" aria-expanded="' + !!state.gioAll + '"><span>Xem tất cả ngày giỗ (' + items.length + ')</span><span class="chev">' + (state.gioAll ? '▲' : '▼') + '</span></button>';
+    if (state.gioAll) html += items.length ? '<ul class="rows cards">' + items.map(gioRow).join('') + '</ul>' : '<section class="card"><p class="note" style="margin:0">Chưa có ai trong nhánh này có ngày giỗ. Chọn một người trên cây, bấm “Ngày mất” (ở chế độ sửa).</p></section>';
     $('#view').innerHTML = html;
+  }
+  function watchRows(cur, q) {
+    var w = watchOf(cur.id), f = fold(q || '');
+    return branchDead(cur).filter(function (p) { return !f || fold(p.name).indexOf(f) >= 0; })
+      .sort(function (a, b) { return a.name.localeCompare(b.name, 'vi'); })
+      .map(function (p) {
+        var gen = genOf(p);
+        return '<label class="wrow"><input type="checkbox" name="w" value="' + esc(p.id) + '"' + (w.indexOf(p.id) >= 0 ? ' checked' : '') + '><span><b>' + esc(p.name) + '</b>' + (gen ? '<small> · đời ' + gen + '</small>' : '') + '</span></label>';
+      }).join('') || '<p class="note" style="margin:8px 0">Không có người đã mất nào' + (q ? ' khớp tìm kiếm.' : ' trong nhánh này.') + '</p>';
+  }
+  var wctx = null;
+  function openWatch() {
+    var cur = rootById(state.troot) || state.tree.roots[0]; if (!cur) return;
+    wctx = cur.id;
+    dlg.innerHTML = '<form class="form" id="wForm" novalidate autocomplete="off"><h2>Chọn người theo dõi</h2>' +
+      '<p class="note" style="margin:0">Nhánh: ' + esc(cur.name) + '. Danh sách này chỉ lưu trên máy này, không làm đổi gia phả.</p>' +
+      '<input type="search" id="wq" placeholder="Tìm theo họ tên…"><div class="wlist" id="wl">' + watchRows(cur, '') + '</div>' +
+      '<div class="actions"><button type="button" class="btn" id="wClear">Bỏ chọn tất cả</button><span class="grow"></span><button type="button" class="btn primary" id="wDone">Xong</button></div></form>';
+    if (!dlg.open) dlg.showModal();
+  }
+  function wToggle(id, on) {
+    var w = watchOf(wctx).filter(function (x) { return x !== id; }); if (on) w.push(id); setWatch(wctx, w);
   }
 
   /* ---------- Form: nhánh / gốc ---------- */
@@ -708,6 +756,10 @@
       '<label class="chk"><input type="checkbox" name="leap"' + (dd.leap ? ' checked' : '') + '> Tháng nhuận</label>' +
       '<div class="row2"><label>Thọ (tuổi)<input type="number" name="tho" inputmode="numeric" min="1" max="130" value="' + esc(dd.tho || '') + '"></label>' +
       '<label>Hưởng dương (tuổi)<input type="number" name="duong" inputmode="numeric" min="1" max="130" value="' + esc(dd.duong || '') + '"></label></div>' +
+      '<p class="note" style="margin:6px 0 0">Ngày giỗ riêng: chỉ nhập nếu gia đình giỗ vào ngày khác. Để trống thì giỗ vào ngày liền trước ngày mất.</p>' +
+      '<div class="row3"><label>Ngày giỗ (âm)<input type="number" name="gd" inputmode="numeric" min="1" max="30" value="' + esc(dd.gd || '') + '"></label>' +
+      '<label>Tháng<input type="number" name="gm" inputmode="numeric" min="1" max="12" value="' + esc(dd.gm || '') + '"></label>' +
+      '<label class="chk" style="align-self:end"><input type="checkbox" name="gleap"' + (dd.gleap ? ' checked' : '') + '> Nhuận</label></div>' +
       '<p class="preview" id="dprev"></p>' +
       '<p class="err" id="formErr"></p><div class="actions">' + (p.dead ? '<button type="button" class="btn danger" id="dClear">Bỏ đánh dấu đã mất</button><span class="grow"></span>' : '') +
       '<button type="button" class="btn" id="cancelBtn">Huỷ</button><button type="submit" class="btn primary">Lưu</button></div></form>';
@@ -716,9 +768,16 @@
   }
   function readDeath() {
     var f = $('#dForm').elements, num = function (n) { var x = parseInt(f[n].value, 10); return isNaN(x) ? null : x; };
-    return { d: num('d'), m: num('m'), y: num('y'), leap: f.leap.checked, tho: num('tho'), duong: num('duong') };
+    return { d: num('d'), m: num('m'), y: num('y'), leap: f.leap.checked, tho: num('tho'), duong: num('duong'), gd: num('gd'), gm: num('gm'), gleap: f.gleap.checked };
+  }
+  function validOwn(v) {
+    if (!v.gd && !v.gm) return '';
+    if (!v.gd || !v.gm) return 'Ngày giỗ riêng: hãy nhập cả ngày và tháng, hoặc để trống cả hai.';
+    if (v.gm < 1 || v.gm > 12 || v.gd < 1 || v.gd > 30) return 'Ngày giỗ riêng không hợp lệ.';
+    return '';
   }
   function validDeath(v) {
+    var oe = validOwn(v); if (oe) return oe;
     if (!v.d && !v.m) { if (v.y != null && (v.y < 1000 || v.y > 2199)) return 'Năm mất không hợp lệ.'; return (v.tho != null && (v.tho < 1 || v.tho > 130)) || (v.duong != null && (v.duong < 1 || v.duong > 130)) ? 'Tuổi phải từ 1 đến 130.' : ''; }
     if (!v.d || !v.m) return 'Hãy nhập cả ngày và tháng, hoặc để trống cả hai nếu chưa biết ngày mất.';
     if (v.m < 1 || v.m > 12 || v.d < 1) return 'Ngày hoặc tháng không hợp lệ.';
@@ -731,11 +790,13 @@
   function syncDeath() {
     if (!$('#dForm')) return;
     var v = readDeath(), pv = $('#dprev');
+    if (!validOwn(v) && v.gd && v.gm && (!v.d || !v.m)) { pv.textContent = 'Ngày giỗ: ' + v.gd + '/' + v.gm + (v.gleap ? ' nhuận' : '') + ' âm (ngày bạn nhập).'; return; }
     if (!v.d && !v.m && !validDeath(v)) { pv.textContent = 'Chưa rõ ngày mất: vẫn được ghi là đã mất, nhưng chưa có ngày giỗ.'; return; }
     if (!v.d || !v.m || validDeath(v)) { pv.textContent = 'Nhập ngày và tháng để xem ngày giỗ.'; return; }
     var Y = v.y || state.today.y, r = resolveLunar(v.d, v.m, Y, v.leap);
     if (!r) { pv.textContent = 'Không tìm được ngày tương ứng.'; return; }
     var gr = L.addDays(r, -1), gl = lunarOf(gr);
+    if (v.gd && v.gm) { pv.textContent = 'Ngày giỗ: ' + v.gd + '/' + v.gm + (v.gleap ? ' nhuận' : '') + ' âm (ngày bạn nhập, không tính từ ngày mất).'; return; }
     pv.textContent = 'Ngày mất tương đương ' + pad(r.d) + '/' + pad(r.m) + '/' + r.y + ' dương. Ngày giỗ: ' + lunTxt(gl) + ' (' + pad(gr.d) + '/' + pad(gr.m) + '/' + gr.y + ' dương)' + (v.y ? '' : ' · tính theo năm ' + Y);
   }
   function saveDeath() {
@@ -743,6 +804,7 @@
     if (msg) { $('#formErr').textContent = msg; return; }
     if (!p) return;
     p.dead = true; p.death = { d: v.d, m: v.m, y: v.y, leap: v.leap, tho: v.tho, duong: v.duong };
+    if (v.gd && v.gm) { p.death.gd = v.gd; p.death.gm = v.gm; p.death.gleap = v.gleap; }
     persistTree(); dlg.close(); toast('Đã lưu'); render();
   }
   function clearDeath() {
@@ -875,7 +937,7 @@
     document.body.classList.toggle('locked', state.locked);
     if (state.locked) { updateStatus(); renderLock(); return; }
     document.body.classList.toggle('on-tree', state.tab === 'tree');
-    $('#title').textContent = { tree: 'Thế phả lưu truyền hậu thế', gio: 'Ngày giỗ sắp tới', settings: 'Cài đặt' }[state.tab];
+    $('#title').textContent = { tree: 'Thế phả lưu truyền hậu thế', gio: 'Ngày giỗ', settings: 'Cài đặt' }[state.tab];
     document.querySelectorAll('#tabs button').forEach(function (b) { b.setAttribute('aria-current', b.dataset.tab === state.tab ? 'page' : 'false'); });
     updateStatus();
     ({ tree: renderTree, gio: renderGio, settings: renderSettings })[state.tab]();
@@ -920,6 +982,9 @@
       case 'tSpouse': openPersonForm(null, { kind: 'spouse', of: state.tsel }); break;
       case 'tChild': openPersonForm(null, { kind: 'child', of: state.tsel }); break;
       case 'reveal': reveal(el.dataset.id); break;
+      case 'gBranch': state.troot = el.dataset.id; renderGio(); break;
+      case 'gWatch': openWatch(); break;
+      case 'gAll': state.gioAll = !state.gioAll; renderGio(); break;
       case 'refresh': refresh(true); break;
       case 'retry': push(); break;
       case 'export': exportData(); break;
@@ -959,10 +1024,16 @@
     else if (id === 'rDel') deleteRoot();
     else if (id === 'pDel') deletePerson();
     else if (id === 'dClear') clearDeath();
+    else if (id === 'wDone') dlg.close();
+    else if (id === 'wClear') { setWatch(wctx, []); dlg.querySelectorAll('input[name=w]').forEach(function (c) { c.checked = false; }); }
     else if (id === 'pDead') { pDeadFlag = true; savePerson(); }
   });
-  dlg.addEventListener('input', function (e) { if (e.target.form && e.target.form.id === 'dForm') syncDeath(); });
-  dlg.addEventListener('close', function () { if (dlg.open) return; /* đã mở form khác ngay sau khi đóng */ dlg.innerHTML = ''; pwCb = null; if (state.tab === 'settings' && !state.locked) renderSettings(); });
+  dlg.addEventListener('input', function (e) {
+    if (e.target.form && e.target.form.id === 'dForm') syncDeath();
+    else if (e.target.id === 'wq') { var cur = rootById(wctx); if (cur) $('#wl').innerHTML = watchRows(cur, e.target.value); }
+  });
+  dlg.addEventListener('change', function (e) { if (e.target.name === 'w') wToggle(e.target.value, e.target.checked); });
+  dlg.addEventListener('close', function () { if (dlg.open) return; /* đã mở form khác ngay sau khi đóng */ dlg.innerHTML = ''; pwCb = null; if (state.tab === 'settings' && !state.locked) renderSettings(); else if (state.tab === 'gio' && !state.locked) renderGio(); });
 
   document.addEventListener('keydown', function (e) {
     if (state.tab !== 'tree' || state.locked || dlg.open || e.ctrlKey || e.metaKey || e.altKey) return;
