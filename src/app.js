@@ -6,7 +6,8 @@
   if (APP_VERSION.indexOf('__') === 0) APP_VERSION = 'dev';
 
   /* ---------- Hằng số & tiện ích ---------- */
-  var KEY_CACHE = 'gp_cache_v1', KEY_OK = 'gp_ok_v1', KEY_PW = 'gp_pw_v1', KEY_COL = 'gp_col_v1';
+  var KEY_CACHE = 'gp_cache_v2', KEY_COL = 'gp_col_v1', LEGACY_CACHE = 'gp_cache_v1';
+  var cacheWriteSeq = 0;
   var DOW = ['Chủ nhật', 'Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy'];
   var LOTUS = '<svg viewBox="0 0 16 24" aria-hidden="true"><path d="M8 1.2c2.1 2.3 2.9 3.7 2.9 5a2.9 2.9 0 0 1-5.8 0c0-1.3.8-2.7 2.9-5z" fill="#FF9F1C"/><path d="M8 4c1 1.2 1.5 2 1.5 2.7a1.5 1.5 0 0 1-3 0C6.5 6 7 5.2 8 4z" fill="#FFE27A"/><rect x="7.35" y="9.2" width="1.3" height="2.4" rx=".6" fill="#4a2a14"/><rect x="3.3" y="11.4" width="9.4" height="10.2" rx="1.5" fill="#B3262B"/><rect x="4.6" y="12" width="1.6" height="9" rx=".8" fill="#E0545A" opacity=".75"/><rect x="3.3" y="14.4" width="9.4" height="1.3" fill="#F2D685"/><rect x="3.3" y="18.2" width="9.4" height="1.3" fill="#F2D685"/><rect x="1.8" y="21.2" width="12.4" height="2.2" rx=".9" fill="#D9A93B"/></svg>';
 
@@ -151,10 +152,52 @@
   function errText(r) {
     if (r.status === 401) return 'Sai mật khẩu.';
     if (r.status === 429) return 'Nhập sai quá nhiều lần. Hãy thử lại sau khoảng 10 phút.';
-    if (r.status === 503) return 'Máy chủ chưa được cấu hình mật khẩu hoặc KV (xem README).';
+    if (r.status === 503) return 'Máy chủ chưa được cấu hình mật khẩu hoặc kho lưu trữ (xem README).';
     return 'Máy chủ gặp lỗi (' + r.status + '). Hãy thử lại.';
   }
-  function saveCache() { LS.set(KEY_CACHE, { version: state.version, tree: state.tree }); LS.set(KEY_OK, true); }
+  function bytesToB64(bytes) {
+    var binary = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
+  function b64ToBytes(value) {
+    var binary = atob(value), bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function cacheKey(password, salt) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'])
+      .then(function (key) {
+        return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: salt, iterations: 180000, hash: 'SHA-256' },
+          key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      });
+  }
+  function saveCache() {
+    var password = state.viewPw || state.editPw;
+    if (!password || !window.crypto || !crypto.subtle) return Promise.resolve(false);
+    var seq = ++cacheWriteSeq, salt = crypto.getRandomValues(new Uint8Array(16));
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return cacheKey(password, salt).then(function (key) {
+      var plain = new TextEncoder().encode(JSON.stringify({ version: state.version, tree: state.tree }));
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, plain);
+    }).then(function (cipher) {
+      if (seq !== cacheWriteSeq) return false;
+      return LS.set(KEY_CACHE, { v: 2, salt: bytesToB64(salt), iv: bytesToB64(iv), data: bytesToB64(new Uint8Array(cipher)) });
+    }).catch(function () { return false; });
+  }
+  function loadCache(password) {
+    var cached = LS.get(KEY_CACHE, null);
+    if (!cached || cached.v !== 2 || !cached.salt || !cached.iv || !cached.data || !window.crypto || !crypto.subtle) return Promise.resolve(null);
+    try {
+      var salt = b64ToBytes(cached.salt), iv = b64ToBytes(cached.iv), data = b64ToBytes(cached.data);
+      return cacheKey(password, salt).then(function (key) {
+        return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, data);
+      }).then(function (plain) {
+        var value = JSON.parse(new TextDecoder().decode(plain)), tree = value && sanitizeTree(value.tree);
+        return tree ? { version: Number.isInteger(value.version) ? value.version : 0, tree: tree } : null;
+      }).catch(function () { return null; });
+    } catch (e) { return Promise.resolve(null); }
+  }
 
   function applyServer(data) {
     var t = sanitizeTree(data.tree) || emptyTree();
@@ -186,7 +229,7 @@
       if (r.status === 200) {
         state.locked = false; state.offline = false;
         if (!state.viewPw) state.viewPw = pw;
-        if (r.data.role === 'view') LS.set(KEY_PW, pw);
+        
         if (r.data.unchanged) { if (manual) toast('Đã là bản mới nhất'); }
         else { applyServer(r.data); if (manual) toast('Đã cập nhật'); }
         render();
@@ -200,7 +243,7 @@
     });
   }
   function lockOut() {
-    state.viewPw = null; state.edit = false; state.editPw = null; LS.del(KEY_PW);
+    state.viewPw = null; state.edit = false; state.editPw = null;
     state.locked = true; render();
   }
 
@@ -836,11 +879,14 @@
     return api('POST', '/api/auth', pw).then(function (r) {
       if (r.status !== 200) return errText(r);
       if (r.data.role !== 'edit') return 'Đây là mật khẩu xem. Cần nhập mật khẩu sửa.';
-      state.edit = true; state.editPw = pw;
-      toast('Đã bật chế độ sửa');
-      render();
-      fetchTree(pw, false); // lấy bản mới nhất để lưu không bị lệch phiên bản
-      return null;
+      // Đồng bộ bản mới nhất trước khi bật quyền sửa để không ghi đè cache cũ.
+      return fetchTree(pw, false).then(function (msg) {
+        if (msg) return msg;
+        state.edit = true; state.editPw = pw;
+        toast('Đã bật chế độ sửa');
+        render();
+        return null;
+      });
     }).catch(function () { return 'Không kết nối được máy chủ.'; });
   }
   function disableEdit() {
@@ -901,7 +947,7 @@
   }
   function forgetDevice() {
     if (!confirm('Khoá app và xoá dữ liệu gia phả đã lưu trên máy này?')) return;
-    [KEY_CACHE, KEY_OK, KEY_PW, KEY_COL].forEach(LS.del);
+    [KEY_CACHE, LEGACY_CACHE, 'gp_ok_v1', 'gp_pw_v1', KEY_COL].forEach(LS.del);
     state.tree = emptyTree(); state.version = 0; state.loaded = false; state.viewPw = null; state.edit = false; state.editPw = null;
     state.dirty = false; state.collapsed = {}; state.seeded = false; state.tsel = null; state.troot = null; state.locked = true; state.tab = 'tree';
     render();
@@ -911,6 +957,7 @@
   function renderLock() {
     $('#view').innerHTML = '<div class="lock"><form class="lock-card" id="lockForm" novalidate autocomplete="off"><div class="seal"><span>Họ</span></div><h1>Thế phả lưu truyền hậu thế</h1><small class="sub">Cội nguồn dòng họ</small><p>Nhập mật khẩu để xem</p>' +
       '<input type="password" name="pw" id="lpw" aria-label="Mật khẩu" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">' +
+      '<p class="note">Nếu không có mạng, mật khẩu này cũng dùng để mở bản sao lưu đã mã hoá trên thiết bị.</p>' +
       '<p class="err" id="lerr" role="alert"></p><button class="btn" type="submit" id="lbtn">Mở</button></form></div>';
     var i = $('#lpw'); if (i) i.focus();
   }
@@ -918,13 +965,22 @@
     var pw = $('#lpw').value, err = $('#lerr'), btn = $('#lbtn');
     if (!pw) { err.textContent = 'Hãy nhập mật khẩu.'; return; }
     btn.disabled = true; err.textContent = 'Đang kiểm tra…';
-    state.loaded = false; // luôn lấy bản đầy đủ khi đăng nhập
+    state.loaded = false;
     api('GET', '/api/tree', pw).then(function (r) {
       if (r.status !== 200) { err.textContent = errText(r); btn.disabled = false; return; }
       state.viewPw = pw; state.locked = false; state.tab = 'tree';
-      if (r.data.role === 'view') LS.set(KEY_PW, pw);
       applyServer(r.data); tvFit = true; render();
-    }).catch(function () { err.textContent = 'Không kết nối được máy chủ.'; btn.disabled = false; });
+    }).catch(function () {
+      loadCache(pw).then(function (cached) {
+        if (!cached) {
+          err.textContent = 'Không có mạng hoặc mật khẩu không mở được bản lưu trên thiết bị.';
+          btn.disabled = false; return;
+        }
+        state.viewPw = pw; state.locked = false; state.tab = 'tree';
+        applyServer({ version: cached.version, tree: cached.tree });
+        state.offline = true; updateStatus(); tvFit = true; render();
+      });
+    });
   }
 
   /* ---------- Điều khiển chung ---------- */
@@ -1117,16 +1173,10 @@
 
   /* ---------- Khởi động ---------- */
   (function boot() {
-    var cache = LS.get(KEY_CACHE, null), pw = LS.get(KEY_PW, null);
-    LS.del(KEY_COL); // bản cũ có nhớ trạng thái thu gọn: nay luôn mở ở 3 đời
-    if (cache && LS.get(KEY_OK, false)) {
-      var t = sanitizeTree(cache.tree);
-      if (t) { state.tree = t; state.version = cache.version || 0; state.loaded = true; state.troot = t.roots.length ? t.roots[0].id : null; seedCollapse(); }
-    }
-    state.viewPw = pw;
-    state.locked = !state.loaded && !pw;
+    // Xoá cache và mật khẩu dạng rõ của các phiên bản cũ; từ bản này luôn khoá khi mở app.
+    LS.del(LEGACY_CACHE); LS.del('gp_ok_v1'); LS.del('gp_pw_v1'); LS.del(KEY_COL);
+    state.viewPw = null; state.locked = true;
     render();
-    if (!state.locked) refresh(false);
   })();
   // font chữ có chân tải xong thì đo lại tên trên thẻ (để xuống dòng đúng)
   if (document.fonts && document.fonts.load) {

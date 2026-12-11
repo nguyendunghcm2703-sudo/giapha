@@ -1,33 +1,50 @@
 # Gia phả (PWA riêng tư trên Cloudflare)
 
-App xem và sửa gia phả dòng họ. Dữ liệu nằm trong **Cloudflare KV**, chỉ trả về khi nhập đúng mật khẩu. Hai mật khẩu là **secret** đặt trong Cloudflare, không có trong code hay repo.
+App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạng **Cloudflare Secrets**, không nằm trong code hay repo.
 
-- `VIEW_PASSWORD`: mật khẩu để **xem**
-- `EDIT_PASSWORD`: mật khẩu để **bật chế độ sửa** (cũng xem được)
+- `VIEW_PASSWORD`: mật khẩu để xem
+- `EDIT_PASSWORD`: mật khẩu để bật chế độ sửa (cũng xem được)
 
-## Cài đặt từng bước
+## Kiến trúc lưu trữ và đồng bộ
 
-1. **Tạo repo GitHub riêng** (nên để *Private*) và đưa toàn bộ thư mục này lên. Đừng đưa file sao lưu JSON của gia phả lên repo.
-2. **Tạo KV**: Cloudflare Dashboard → *Storage & databases* → *KV* → *Create* (tên tuỳ ý, ví dụ `giapha`). Copy **ID** của namespace vừa tạo.
-3. Mở `wrangler.jsonc`, thay `THAY_BANG_ID_KV_CUA_BAN` bằng ID đó. Commit và push.
-4. **Tạo project**: *Workers & Pages* → *Create* → *Import a repository* → chọn repo. Cài đặt:
-   - Build command: `npm install && npm run build`
-   - Deploy command: `npx wrangler deploy`
-5. Sau khi deploy xong, vào Worker `giapha` → *Settings* → *Variables and Secrets* → **Add** (loại *Secret*):
-   - `VIEW_PASSWORD` = mật khẩu xem
-   - `EDIT_PASSWORD` = mật khẩu sửa
-   Bấm *Deploy* để áp dụng. Secret đặt trong dashboard sẽ được giữ nguyên qua các lần deploy sau.
-6. Mở địa chỉ `https://giapha.<tài-khoản>.workers.dev`, nhập mật khẩu xem. Vào **Cài đặt → Chế độ sửa**, nhập mật khẩu sửa để bắt đầu tạo cây.
+- `GP_KV` là nguồn dữ liệu cũ và chỉ được đọc một lần khi Durable Object khởi tạo lần đầu.
+- `GiaPhaStorage` (Durable Object, ID cố định) là nguồn dữ liệu chuẩn sau migration.
+- Mọi lần đọc/ghi gia phả đi qua cùng một Durable Object. Ghi dữ liệu dùng transaction và so sánh `base` trong transaction, tránh hai thiết bị cùng ghi đè nhau.
+- Nếu dữ liệu KV cũ bị lỗi JSON hoặc không qua kiểm tra toàn vẹn, migration dừng với lỗi máy chủ; **không tự tạo gia phả rỗng và không ghi đè dữ liệu cũ**.
+- Giới hạn body được kiểm tra theo số byte thực đọc, không phụ thuộc riêng header `Content-Length`.
+- Backend kiểm tra ID duy nhất, liên kết cha/con và vợ/chồng, nhánh gốc, ngày tháng và vòng lặp phả hệ.
 
-Nếu thấy “Máy chủ chưa được cấu hình mật khẩu hoặc KV”: kiểm tra lại bước 3 (ID KV, binding tên `GP_KV`) và bước 5 (hai secret).
+## Triển khai
+
+1. Giữ nguyên KV namespace hiện tại (`GP_KV`) và hai Cloudflare Secrets `VIEW_PASSWORD`, `EDIT_PASSWORD`.
+2. Deploy phiên bản mới. Wrangler sẽ áp dụng migration `v1` để tạo SQLite-backed Durable Object class `GiaPhaStorage`.
+3. Lần gọi API đầu tiên khởi tạo DO và migrate bản ghi `tree` từ KV. Theo dõi log Worker; nếu migration báo lỗi dữ liệu, dừng lại và khôi phục/kiểm tra backup trước khi thử lại.
+4. Sau khi xác nhận app đọc/ghi bình thường, **không xoá KV cũ ngay**. Giữ nó như bản lưu dự phòng read-only trong giai đoạn kiểm chứng.
+5. Xuất JSON từ Cài đặt trước khi deploy; giữ file backup ở nơi riêng tư, không commit lên GitHub.
+
+## Bảo vệ dữ liệu trên thiết bị
+
+- Mật khẩu xem không còn được lưu trong localStorage.
+- Bản cache offline được mã hoá bằng AES-GCM; khoá được dẫn xuất từ mật khẩu người dùng qua PBKDF2-SHA-256. Khi mở app, người dùng phải nhập mật khẩu; nếu không có mạng, app thử giải mã cache cục bộ.
+- Cache phiên bản cũ chưa mã hoá sẽ bị loại bỏ khi nâng cấp. Sau lần đăng nhập online thành công, cache mới được tạo ở dạng mã hoá.
+- Xoá dữ liệu trình duyệt hoặc dùng Cài đặt → Khoá và xoá dữ liệu trên máy này để xoá cache.
+- Mã hoá cache giúp giảm rủi ro khi dữ liệu localStorage bị đọc trực tiếp, nhưng không thay thế bảo mật thiết bị, khoá màn hình hay bảo vệ trình duyệt đang mở.
+
+## Rate limit
+
+Số lần nhập sai được lưu trong Durable Object và cập nhật bằng transaction, tránh race do nhiều request cùng lúc. Ngưỡng hiện tại: 8 lần trong 10 phút theo IP.
+
+## Phát triển và kiểm thử
+
+```sh
+npm install
+npm test
+npm run build
+npx wrangler dev
+```
+
+Local development cần `.dev.vars` với hai secret. File này không được commit.
 
 ## Chuyển dữ liệu từ Lịch Việt cũ
-Trong Lịch Việt bản cũ: Cài đặt → Sao lưu → Xuất file JSON. Trong app Gia phả: bật chế độ sửa → Cài đặt → Sao lưu → Nhập từ file. Ngày mất nhập theo dương lịch trước đây sẽ được đổi sang âm lịch.
 
-## Cách hoạt động
-- `worker.js`: `POST /api/auth`, `GET /api/tree`, `PUT /api/tree` (cần quyền sửa, có kiểm tra phiên bản để hai người sửa cùng lúc không đè nhau). Nhập sai mật khẩu 8 lần trong 10 phút thì bị khoá tạm theo địa chỉ IP.
-- App nhớ mật khẩu **xem** trên máy đã đăng nhập (để mở nhanh và dùng offline). Mật khẩu **sửa** không bao giờ được lưu, chỉ giữ trong lúc bật chế độ sửa.
-- “Khoá và xoá dữ liệu trên máy này” (Cài đặt) xoá bản lưu và mật khẩu đã nhớ.
-
-## Chạy thử trên máy
-`npm install`, rồi `npx wrangler dev` (tạo file `.dev.vars` chứa `VIEW_PASSWORD=...` và `EDIT_PASSWORD=...`; file này đã được bỏ qua trong `.gitignore`).
+Trong Lịch Việt bản cũ: Cài đặt → Sao lưu → Xuất file JSON. Trong app Gia phả: bật chế độ sửa → Cài đặt → Sao lưu → Nhập từ file. Ngày mất nhập theo dương lịch sẽ được đổi sang âm lịch.

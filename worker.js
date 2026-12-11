@@ -1,106 +1,290 @@
-/* Worker cho app Gia phả.
- * - Mật khẩu là 2 SECRET đặt trong Cloudflare (không nằm trong code hay repo):
- *     VIEW_PASSWORD = mật khẩu để XEM gia phả
- *     EDIT_PASSWORD = mật khẩu để SỬA gia phả (cũng xem được)
- * - Dữ liệu gia phả nằm trong KV (binding GP_KV), khoá "tree".
- * - Các đường dẫn /api/* do Worker xử lý; mọi đường dẫn khác trả về file tĩnh của app (binding ASSETS).
- * Mật khẩu gửi qua header X-Password (không đưa lên URL). */
-
+/* Gia phả PWA — API Worker + Durable Object.
+ * KV chỉ là nguồn dữ liệu legacy để migrate đúng một lần.
+ * Durable Object là nguồn dữ liệu chuẩn, tuần tự hoá mọi lần ghi.
+ */
 const enc = new TextEncoder();
-const MAX_BODY = 2 * 1024 * 1024;   // 2 MB
+const MAX_BODY = 2 * 1024 * 1024;
 const MAX_PEOPLE = 5000;
-const FAIL_LIMIT = 8;               // sai quá số lần này trong 10 phút thì tạm khoá theo địa chỉ IP
-const FAIL_WINDOW = 600;
+const MAX_ROOTS = 200;
+const FAIL_LIMIT = 8;
+const FAIL_WINDOW_MS = 10 * 60 * 1000;
 
-const json = (obj, status = 200) =>
-  new Response(JSON.stringify(obj), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
-  });
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status,
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+});
+const emptyTree = () => ({ roots: [], people: [] });
 
-// So sánh không lộ độ dài hay vị trí ký tự khác nhau (so băm SHA-256 của hai chuỗi)
+export function validTree(t) {
+  if (!t || !Array.isArray(t.roots) || !Array.isArray(t.people) ||
+      t.people.length > MAX_PEOPLE || t.roots.length > MAX_ROOTS) return false;
+
+  const people = new Map();
+  for (const p of t.people) {
+    if (!p || typeof p.id !== 'string' || !p.id.trim() || p.id.length > 60 ||
+        typeof p.name !== 'string' || !p.name.trim() || p.name.length > 60 ||
+        !['m', 'f'].includes(p.sex) || typeof p.note !== 'string' || p.note.length > 60 ||
+        typeof p.isSpouse !== 'boolean' || typeof p.dead !== 'boolean') return false;
+    if (people.has(p.id)) return false;
+    for (const k of ['bd', 'bm', 'by']) {
+      const v = p[k];
+      if (v !== null && v !== undefined && !Number.isInteger(v)) return false;
+    }
+    if (p.bd != null && (p.bd < 1 || p.bd > 31)) return false;
+    if (p.bm != null && (p.bm < 1 || p.bm > 12)) return false;
+    if (p.by != null && (p.by < 1000 || p.by > 2199)) return false;
+    if (p.parent != null && (typeof p.parent !== 'string' || p.parent.length > 60)) return false;
+    if (p.spouse != null && (typeof p.spouse !== 'string' || p.spouse.length > 60)) return false;
+    if (p.dead) {
+      if (!p.death || typeof p.death !== 'object') return false;
+      const d = p.death;
+      for (const [k, lo, hi] of [['d', 1, 31], ['m', 1, 12], ['y', 1000, 2199],
+        ['gd', 1, 30], ['gm', 1, 12], ['tho', 1, 130], ['duong', 1, 130]]) {
+        if (d[k] != null && (!Number.isInteger(d[k]) || d[k] < lo || d[k] > hi)) return false;
+      }
+    } else if (p.death != null) return false;
+    people.set(p.id, p);
+  }
+
+  const rootIds = new Set(), rootPeople = new Set();
+  for (const r of t.roots) {
+    if (!r || typeof r.id !== 'string' || !r.id.trim() || r.id.length > 60 ||
+        typeof r.personId !== 'string' || typeof r.name !== 'string' || r.name.length > 30 ||
+        typeof r.clan !== 'string' || r.clan.length > 30 ||
+        typeof r.branch !== 'string' || r.branch.length > 30 ||
+        typeof r.desc !== 'string' || r.desc.length > 200 ||
+        !Number.isInteger(r.gen) || r.gen < 1 || r.gen > 99) return false;
+    if (rootIds.has(r.id) || rootPeople.has(r.personId)) return false;
+    const person = people.get(r.personId);
+    if (!person || person.isSpouse || person.parent != null) return false;
+    rootIds.add(r.id);
+    rootPeople.add(r.personId);
+  }
+
+  for (const p of people.values()) {
+    if (p.parent != null) {
+      const parent = people.get(p.parent);
+      if (!parent || parent.isSpouse || parent.id === p.id || p.isSpouse) return false;
+    }
+    if (p.spouse != null) {
+      const spouse = people.get(p.spouse);
+      if (!spouse || spouse.id === p.id || spouse.spouse !== p.id || spouse.isSpouse === p.isSpouse) return false;
+    }
+    if (p.isSpouse && (!p.spouse || p.parent != null)) return false;
+  }
+
+  // Ngăn vòng lặp phả hệ do parent tham chiếu ngược hoặc tự tham chiếu.
+  const done = new Set();
+  for (const p of people.values()) {
+    let cur = p, path = new Set();
+    while (cur && cur.parent) {
+      if (path.has(cur.id)) return false;
+      if (done.has(cur.id)) break;
+      path.add(cur.id);
+      cur = people.get(cur.parent);
+    }
+    for (const id of path) done.add(id);
+  }
+  return true;
+}
+
 async function same(a, b) {
   const [ha, hb] = await Promise.all([
     crypto.subtle.digest('SHA-256', enc.encode(a)),
     crypto.subtle.digest('SHA-256', enc.encode(b))
   ]);
   const x = new Uint8Array(ha), y = new Uint8Array(hb);
-  let d = 0;
-  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
-  return d === 0;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function readBoundedBody(request) {
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_BODY) return { error: 'too_big' };
+  if (!request.body) return { error: 'bad_json' };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY) {
+        await reader.cancel();
+        return { error: 'too_big' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return { body: JSON.parse(new TextDecoder().decode(bytes)) }; }
+  catch { return { error: 'bad_json' }; }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export class GiaPhaStorage {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.ready = ctx.blockConcurrencyWhile(async () => {
+      const existing = await ctx.storage.get('record');
+      if (existing !== undefined) {
+        if (!existing || !Number.isInteger(existing.version) || existing.version < 0 ||
+            !Number.isFinite(existing.updatedAt) || !validTree(existing.tree)) {
+          throw new Error('Stored Durable Object record is invalid');
+        }
+        return;
+      }
+      // Migration one-time KV -> DO. Corrupt legacy data is a hard error:
+      // never silently replace a family tree with an empty tree.
+      if (!env.GP_KV) throw new Error('Missing legacy GP_KV binding');
+      const raw = await env.GP_KV.get('tree');
+      let record = { version: 0, updatedAt: 0, tree: emptyTree() };
+      if (raw) {
+        let parsed;
+        try { parsed = JSON.parse(raw); }
+        catch { throw new Error('Legacy KV tree contains invalid JSON; restore a backup before migration'); }
+        if (!parsed || !Number.isInteger(parsed.version) || parsed.version < 0 ||
+            !Number.isFinite(parsed.updatedAt) || !validTree(parsed.tree)) {
+          throw new Error('Legacy KV tree failed integrity validation; restore a backup before migration');
+        }
+        record = parsed;
+      }
+      await ctx.storage.put('record', record);
+      await ctx.storage.put('migration', { from: 'GP_KV', migratedAt: Date.now() });
+    });
+  }
 
-// Trả về { role: 'edit' | 'view' } hoặc { error: Response }
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    if (url.pathname === '/rate/check' && request.method === 'GET') {
+      const ip = url.searchParams.get('ip') || 'unknown';
+      const key = 'fail:' + ip;
+      const item = await this.ctx.storage.get(key);
+      if (!item || Date.now() - item.startedAt >= FAIL_WINDOW_MS) {
+        if (item) await this.ctx.storage.delete(key);
+        return json({ fails: 0 });
+      }
+      return json({ fails: item.count });
+    }
+    if (url.pathname === '/rate/fail' && request.method === 'POST') {
+      const ip = url.searchParams.get('ip') || 'unknown';
+      const key = 'fail:' + ip;
+      const count = await this.ctx.storage.transaction(async tx => {
+        const item = await tx.get(key);
+        const current = item && Date.now() - item.startedAt < FAIL_WINDOW_MS
+          ? item : { count: 0, startedAt: Date.now() };
+        const next = { count: current.count + 1, startedAt: current.startedAt };
+        await tx.put(key, next);
+        return next.count;
+      });
+      return json({ fails: count });
+    }
+    if (url.pathname === '/rate/reset' && request.method === 'POST') {
+      const ip = url.searchParams.get('ip') || 'unknown';
+      await this.ctx.storage.delete('fail:' + ip);
+      return json({ ok: true });
+    }
+    if (url.pathname !== '/tree') return json({ error: 'not_found' }, 404);
+
+    if (request.method === 'GET') {
+      const cur = await this.ctx.storage.get('record');
+      if (url.searchParams.get('v') === String(cur.version)) {
+        return json({ version: cur.version, unchanged: true });
+      }
+      return json(cur);
+    }
+    if (request.method === 'PUT') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || !Number.isInteger(body.base) || !validTree(body.tree)) {
+        return json({ error: 'bad_data' }, 400);
+      }
+      const result = await this.ctx.storage.transaction(async tx => {
+        const cur = await tx.get('record');
+        if (cur.version !== body.base) {
+          return { conflict: true, version: cur.version, tree: cur.tree };
+        }
+        const next = { version: cur.version + 1, updatedAt: Date.now(), tree: body.tree };
+        await tx.put('record', next);
+        return { version: next.version, updatedAt: next.updatedAt };
+      });
+      return result.conflict ? json({ error: 'conflict', version: result.version, tree: result.tree }, 409) : json(result);
+    }
+    return json({ error: 'method' }, 405);
+  }
+}
+
 async function authenticate(request, env) {
-  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD) return { error: json({ error: 'config' }, 503) };
-  if (!env.GP_KV) return { error: json({ error: 'kv' }, 503) };
+  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_DO || !env.GP_KV) {
+    return { error: json({ error: 'config' }, 503) };
+  }
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  const failKey = 'fail:' + ip;
-  let fails = 0;
-  try { fails = parseInt((await env.GP_KV.get(failKey)) || '0', 10) || 0; } catch (e) { /* bỏ qua */ }
+  const id = env.GP_DO.idFromName('giapha-global-v1');
+  const stub = env.GP_DO.get(id);
+  let rate;
+  try {
+    rate = await stub.fetch('https://storage/rate/check?ip=' + encodeURIComponent(ip));
+  } catch { return { error: json({ error: 'storage' }, 503) }; }
+  const { fails = 0 } = await rate.json();
   if (fails >= FAIL_LIMIT) return { error: json({ error: 'locked' }, 429) };
 
   let pw = request.headers.get('X-Password') || '';
-  try { pw = decodeURIComponent(pw); } catch (e) { /* giữ nguyên */ }
-  if (pw && (await same(pw, env.EDIT_PASSWORD))) return { role: 'edit' };
-  if (pw && (await same(pw, env.VIEW_PASSWORD))) return { role: 'view' };
-
-  await sleep(400); // làm chậm việc đoán mật khẩu
-  try { await env.GP_KV.put(failKey, String(fails + 1), { expirationTtl: FAIL_WINDOW }); } catch (e) { /* hết hạn mức ghi: bỏ qua */ }
+  try { pw = decodeURIComponent(pw); } catch { /* keep raw value */ }
+  const edit = pw && await same(pw, env.EDIT_PASSWORD);
+  const view = !edit && pw && await same(pw, env.VIEW_PASSWORD);
+  if (edit || view) {
+    await stub.fetch('https://storage/rate/reset?ip=' + encodeURIComponent(ip), { method: 'POST' });
+    return { role: edit ? 'edit' : 'view', stub };
+  }
+  await sleep(350);
+  try { await stub.fetch('https://storage/rate/fail?ip=' + encodeURIComponent(ip), { method: 'POST' }); }
+  catch { return { error: json({ error: 'storage' }, 503) }; }
   return { error: json({ error: 'password' }, 401) };
-}
-
-const emptyTree = () => ({ roots: [], people: [] });
-async function load(env) {
-  const raw = await env.GP_KV.get('tree');
-  if (!raw) return { version: 0, updatedAt: 0, tree: emptyTree() };
-  try { return JSON.parse(raw); } catch (e) { return { version: 0, updatedAt: 0, tree: emptyTree() }; }
-}
-
-function validTree(t) {
-  return t && Array.isArray(t.roots) && Array.isArray(t.people) && t.people.length <= MAX_PEOPLE && t.roots.length <= 200;
 }
 
 async function handleApi(request, env, url) {
   const path = url.pathname;
   if (path !== '/api/tree' && path !== '/api/auth') return json({ error: 'not_found' }, 404);
+  if (!['GET', 'POST', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
   const auth = await authenticate(request, env);
   if (auth.error) return auth.error;
-
   if (path === '/api/auth') {
     if (request.method !== 'POST') return json({ error: 'method' }, 405);
     return json({ role: auth.role });
   }
-
   if (request.method === 'GET') {
-    const cur = await load(env);
-    if (url.searchParams.get('v') === String(cur.version)) return json({ version: cur.version, role: auth.role, unchanged: true });
-    return json({ version: cur.version, role: auth.role, updatedAt: cur.updatedAt, tree: cur.tree });
+    const response = await auth.stub.fetch('https://storage/tree' + url.search);
+    const data = await response.json();
+    return json({ ...data, role: auth.role }, response.status);
   }
-
-  if (request.method === 'PUT') {
-    if (auth.role !== 'edit') return json({ error: 'forbidden' }, 403);
-    const len = parseInt(request.headers.get('content-length') || '0', 10);
-    if (len > MAX_BODY) return json({ error: 'too_big' }, 413);
-    let body;
-    try { body = await request.json(); } catch (e) { return json({ error: 'bad_json' }, 400); }
-    if (!body || !validTree(body.tree) || !Number.isInteger(body.base)) return json({ error: 'bad_data' }, 400);
-    const cur = await load(env);
-    if (cur.version !== body.base) return json({ error: 'conflict', version: cur.version, tree: cur.tree }, 409);
-    const next = { version: cur.version + 1, updatedAt: Date.now(), tree: body.tree };
-    await env.GP_KV.put('tree', JSON.stringify(next));
-    return json({ version: next.version, updatedAt: next.updatedAt });
-  }
-  return json({ error: 'method' }, 405);
+  if (auth.role !== 'edit') return json({ error: 'forbidden' }, 403);
+  const parsed = await readBoundedBody(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.error === 'too_big' ? 413 : 400);
+  const response = await auth.stub.fetch('https://storage/tree', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(parsed.body)
+  });
+  return new Response(await response.text(), {
+    status: response.status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+  });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
-      try { return await handleApi(request, env, url); } catch (e) { return json({ error: 'server' }, 500); }
+      try { return await handleApi(request, env, url); }
+      catch (error) { return json({ error: 'server' }, 500); }
     }
     return env.ASSETS.fetch(request);
   }
