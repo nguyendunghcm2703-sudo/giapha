@@ -239,8 +239,61 @@ async function authenticate(request, env) {
   return { error: json({ error: 'password' }, 401) };
 }
 
+
+async function handleTreeDiagnostics(request, env) {
+  // Read-only endpoint: deliberately does not call GP_DO or write to KV.
+  if (request.method !== 'GET') return json({ error: 'method' }, 405);
+  if (!env.EDIT_PASSWORD || !env.GP_KV) return json({ error: 'config' }, 503);
+
+  let password = request.headers.get('X-Password') || '';
+  try { password = decodeURIComponent(password); } catch { /* keep raw value */ }
+  if (!password || !(await same(password, env.EDIT_PASSWORD))) {
+    await sleep(400);
+    return json({ error: 'password' }, 401);
+  }
+
+  const raw = await env.GP_KV.get('tree');
+  if (!raw) {
+    return json({
+      readOnly: true, source: 'GP_KV', recordFound: false, jsonValid: true,
+      treeShapeValid: true, recordMetadataValid: true, migrationReady: true,
+      version: 0, updatedAt: 0, peopleCount: 0, rootsCount: 0, validator: 'pass'
+    });
+  }
+
+  let record;
+  try { record = JSON.parse(raw); }
+  catch {
+    return json({
+      readOnly: true, source: 'GP_KV', recordFound: true, jsonValid: false,
+      treeShapeValid: false, recordMetadataValid: false, migrationReady: false,
+      validator: 'not_run', reason: 'invalid_json'
+    });
+  }
+
+  const tree = record && record.tree;
+  const treeShapeValid = !!tree && Array.isArray(tree.people) && Array.isArray(tree.roots);
+  const peopleCount = treeShapeValid ? tree.people.length : null;
+  const rootsCount = treeShapeValid ? tree.roots.length : null;
+  const recordMetadataValid = !!record && Number.isInteger(record.version) &&
+    record.version >= 0 && Number.isFinite(record.updatedAt);
+  const validatorPass = treeShapeValid && validTree(tree);
+  const migrationReady = recordMetadataValid && validatorPass;
+
+  return json({
+    readOnly: true, source: 'GP_KV', recordFound: true, jsonValid: true,
+    treeShapeValid, recordMetadataValid, migrationReady,
+    version: recordMetadataValid ? record.version : null,
+    updatedAt: recordMetadataValid ? record.updatedAt : null,
+    peopleCount, rootsCount,
+    validator: validatorPass ? 'pass' : 'fail',
+    reason: migrationReady ? null : (!recordMetadataValid ? 'invalid_record_metadata' : 'tree_validation_failed')
+  });
+}
+
 async function handleApi(request, env, url) {
   const path = url.pathname;
+  if (path === '/api/diagnostics/tree') return handleTreeDiagnostics(request, env);
   if (path !== '/api/tree' && path !== '/api/auth') return json({ error: 'not_found' }, 404);
   if (path === '/api/auth' && request.method !== 'POST') return json({ error: 'method' }, 405);
   if (path === '/api/tree' && !['GET', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
