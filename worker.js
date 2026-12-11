@@ -242,7 +242,8 @@ async function authenticate(request, env) {
 async function handleApi(request, env, url) {
   const path = url.pathname;
   if (path !== '/api/tree' && path !== '/api/auth') return json({ error: 'not_found' }, 404);
-  if (!['GET', 'POST', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
+  if (path === '/api/auth' && request.method !== 'POST') return json({ error: 'method' }, 405);
+  if (path === '/api/tree' && !['GET', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
   const auth = await authenticate(request, env);
   if (auth.error) return auth.error;
   if (path === '/api/auth') {
