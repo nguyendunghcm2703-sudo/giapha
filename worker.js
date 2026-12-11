@@ -213,41 +213,77 @@ export class GiaPhaStorage {
   }
 }
 
+
+/** Isolated login throttling: deliberately has no access to genealogy KV. */
+export class GiaPhaRateLimiter {
+  constructor(ctx) { this.ctx = ctx; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method !== 'POST') return json({ error: 'method' }, 405);
+    const ip = url.searchParams.get('ip') || 'unknown';
+    const key = 'fail:' + ip;
+    if (url.pathname === '/rate/attempt') {
+      const result = await this.ctx.storage.transaction(async tx => {
+        const item = await tx.get(key);
+        const current = item && Date.now() - item.startedAt < FAIL_WINDOW_MS
+          ? item : { count: 0, startedAt: Date.now() };
+        if (current.count >= FAIL_LIMIT) return { locked: true, fails: current.count };
+        const next = { count: current.count + 1, startedAt: current.startedAt };
+        await tx.put(key, next);
+        return { locked: false, fails: next.count };
+      });
+      return json(result);
+    }
+    if (url.pathname === '/rate/reset') {
+      await this.ctx.storage.delete(key);
+      return json({ ok: true });
+    }
+    return json({ error: 'not_found' }, 404);
+  }
+}
+
 async function authenticate(request, env) {
-  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_DO || !env.GP_KV) {
+  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_RATE || !env.GP_DO || !env.GP_KV) {
     return { error: json({ error: 'config' }, 503) };
   }
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  const id = env.GP_DO.idFromName('giapha-global-v1');
-  const stub = env.GP_DO.get(id);
+  const rateId = env.GP_RATE.idFromName('giapha-login-rate-v1');
+  const rateStub = env.GP_RATE.get(rateId);
   let attempt;
   try {
-    const response = await stub.fetch('https://storage/rate/attempt?ip=' + encodeURIComponent(ip), { method: 'POST' });
+    const response = await rateStub.fetch('https://rate/rate/attempt?ip=' + encodeURIComponent(ip), { method: 'POST' });
     attempt = await response.json();
-  } catch { return { error: json({ error: 'storage' }, 503) }; }
+  } catch { return { error: json({ error: 'rate_storage' }, 503) }; }
   if (attempt.locked) return { error: json({ error: 'locked' }, 429) };
 
   let pw = request.headers.get('X-Password') || '';
   try { pw = decodeURIComponent(pw); } catch { /* keep raw value */ }
   const edit = pw && await same(pw, env.EDIT_PASSWORD);
   const view = !edit && pw && await same(pw, env.VIEW_PASSWORD);
-  if (edit || view) {
-    await stub.fetch('https://storage/rate/reset?ip=' + encodeURIComponent(ip), { method: 'POST' });
-    return { role: edit ? 'edit' : 'view', stub };
+  if (!edit && !view) {
+    await sleep(350);
+    return { error: json({ error: 'password' }, 401) };
   }
-  await sleep(350);
-  return { error: json({ error: 'password' }, 401) };
+
+  // Only authenticated requests may initialize the migration-capable storage DO.
+  let stub;
+  try {
+    const id = env.GP_DO.idFromName('giapha-global-v1');
+    stub = env.GP_DO.get(id);
+    await rateStub.fetch('https://rate/rate/reset?ip=' + encodeURIComponent(ip), { method: 'POST' });
+  } catch { return { error: json({ error: 'storage' }, 503) }; }
+  return { role: edit ? 'edit' : 'view', stub };
 }
 
 
 async function handleTreeDiagnostics(request, env) {
   // Read-only endpoint: deliberately does not call GP_DO or write to KV.
   if (request.method !== 'GET') return json({ error: 'method' }, 405);
-  if (!env.EDIT_PASSWORD || !env.GP_KV) return json({ error: 'config' }, 503);
+  if (!env.DIAGNOSTICS_TOKEN || !env.GP_KV) return json({ error: 'config' }, 503);
 
-  let password = request.headers.get('X-Password') || '';
+  let password = request.headers.get('X-Diagnostics-Token') || '';
   try { password = decodeURIComponent(password); } catch { /* keep raw value */ }
-  if (!password || !(await same(password, env.EDIT_PASSWORD))) {
+  if (!password || !(await same(password, env.DIAGNOSTICS_TOKEN))) {
     await sleep(400);
     return json({ error: 'password' }, 401);
   }
