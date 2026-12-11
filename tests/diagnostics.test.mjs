@@ -50,7 +50,7 @@ test('diagnostics reports corrupt JSON without revealing its contents', async ()
   assert.equal(JSON.stringify(result).includes('private-data'), false);
 });
 
-test('diagnostics requires edit password and GET method', async () => {
+test('diagnostics requires a dedicated token and GET method', async () => {
   const env = { DIAGNOSTICS_TOKEN: 'test-diagnostics-token', GP_KV: { get: async () => null } };
   const denied = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree'), env);
   assert.equal(denied.status, 401);
