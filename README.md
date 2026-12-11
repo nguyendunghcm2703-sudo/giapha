@@ -69,3 +69,17 @@ Trước khi migration production cần có bản backup độc lập, được 
 4. Chỉ sau khi xác minh mới deploy Worker KV cũ; giữ nguyên bản backup DO để có thể phục hồi lại.
 
 PR này chưa cung cấp một luồng export/restore Durable Object đã được kiểm thử đầu-cuối. Do đó, không xem rollback về Worker KV cũ là an toàn cho đến khi có quy trình backup/restore được triển khai và kiểm chứng riêng.
+
+
+## Tạo snapshot rollback an toàn sau migration
+
+Khi Durable Object đã là nguồn dữ liệu chuẩn, người có quyền sửa có thể mở Cài đặt → Sao lưu → **Cập nhật bản sao lưu rollback**. Worker sẽ:
+1. xác thực bằng quyền sửa;
+2. đặt khóa ghi ngắn hạn trong Durable Object;
+3. lấy snapshot record mới nhất trong khi mọi lần ghi bị từ chối tạm thời;
+4. ghi nguyên record (gồm version, updatedAt và tree) vào khóa KV `tree`;
+5. gỡ khóa ghi trong khối `finally`.
+
+Endpoint `POST /api/admin/backup-to-kv` không trả nội dung gia phả, chỉ trả metadata snapshot. Nếu tiến trình bị gián đoạn trước khi gỡ khóa, khóa tự hết hạn sau 60 giây. KV có tính nhất quán lan truyền, vì vậy hãy chờ ít nhất vài phút sau khi snapshot thành công trước khi chuyển traffic về Worker KV cũ. Duy trì bản backup độc lập; snapshot KV không thay thế backup ngoài hệ thống.
+
+Trước khi rollback, tạm dừng người dùng chỉnh sửa, tạo snapshot mới nhất, chờ KV lan truyền, rồi mới chuyển Worker về phiên bản KV. Sau khi rollback, xác minh phiên bản và số lượng người/nhánh qua diagnostics. Không xoá Durable Object hoặc bản backup độc lập trong quá trình này.
