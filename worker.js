@@ -137,11 +137,11 @@ function validTree(t) {
 async function handleTreeDiagnostics(request, env) {
   // Temporary read-only route. It intentionally bypasses authenticate(), which writes KV rate-limit counters.
   if (request.method !== 'GET') return json({ error: 'method' }, 405);
-  if (!env.EDIT_PASSWORD || !env.GP_KV) return json({ error: 'config' }, 503);
+  if (!env.DIAGNOSTICS_TOKEN || !env.GP_KV) return json({ error: 'config' }, 503);
 
-  let password = request.headers.get('X-Password') || '';
-  try { password = decodeURIComponent(password); } catch (e) { /* keep raw value */ }
-  if (!password || !(await same(password, env.EDIT_PASSWORD))) {
+  let token = request.headers.get('X-Diagnostics-Token') || '';
+  try { token = decodeURIComponent(token); } catch (e) { /* keep raw value */ }
+  if (!token || !(await same(token, env.DIAGNOSTICS_TOKEN))) {
     await sleep(400);
     return json({ error: 'password' }, 401);
   }
