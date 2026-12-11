@@ -243,7 +243,7 @@ export class GiaPhaRateLimiter {
 }
 
 async function authenticate(request, env) {
-  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_RATE || !env.GP_DO || !env.GP_KV) {
+  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_RATE || !env.GP_KV) {
     return { error: json({ error: 'config' }, 503) };
   }
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
