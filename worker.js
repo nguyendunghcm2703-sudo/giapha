@@ -183,6 +183,32 @@ export class GiaPhaStorage {
       await this.ctx.storage.delete('fail:' + ip);
       return json({ ok: true });
     }
+    if (url.pathname === '/backup/lock' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || typeof body.token !== 'string' || body.token.length < 20 || body.token.length > 100) {
+        return json({ error: 'bad_token' }, 400);
+      }
+      const result = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (currentLock && currentLock.expiresAt > Date.now()) return { busy: true };
+        const record = await tx.get('record');
+        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + 60_000 });
+        return { busy: false, record };
+      });
+      return result.busy ? json({ error: 'backup_in_progress' }, 409) : json({ record: result.record });
+    }
+    if (url.pathname === '/backup/unlock' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      const released = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (!currentLock || currentLock.token !== body?.token) return false;
+        await tx.delete('backupLock');
+        return true;
+      });
+      return json({ released });
+    }
     if (url.pathname !== '/tree') return json({ error: 'not_found' }, 404);
 
     if (request.method === 'GET') {
@@ -199,6 +225,8 @@ export class GiaPhaStorage {
         return json({ error: 'bad_data' }, 400);
       }
       const result = await this.ctx.storage.transaction(async tx => {
+        const backupLock = await tx.get('backupLock');
+        if (backupLock && backupLock.expiresAt > Date.now()) return { backupLocked: true };
         const cur = await tx.get('record');
         if (cur.version !== body.base) {
           return { conflict: true, version: cur.version, tree: cur.tree };
@@ -207,6 +235,7 @@ export class GiaPhaStorage {
         await tx.put('record', next);
         return { version: next.version, updatedAt: next.updatedAt };
       });
+      if (result.backupLocked) return json({ error: 'backup_in_progress' }, 423);
       return result.conflict ? json({ error: 'conflict', version: result.version, tree: result.tree }, 409) : json(result);
     }
     return json({ error: 'method' }, 405);
@@ -330,14 +359,54 @@ async function handleTreeDiagnostics(request, env) {
 async function handleApi(request, env, url) {
   const path = url.pathname;
   if (path === '/api/diagnostics/tree') return handleTreeDiagnostics(request, env);
-  if (path !== '/api/tree' && path !== '/api/auth') return json({ error: 'not_found' }, 404);
-  if (path === '/api/auth' && request.method !== 'POST') return json({ error: 'method' }, 405);
+  const isBackup = path === '/api/admin/backup-to-kv';
+  if (path !== '/api/tree' && path !== '/api/auth' && !isBackup) return json({ error: 'not_found' }, 404);
+  if ((path === '/api/auth' || isBackup) && request.method !== 'POST') return json({ error: 'method' }, 405);
   if (path === '/api/tree' && !['GET', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
   const auth = await authenticate(request, env);
   if (auth.error) return auth.error;
-  if (path === '/api/auth') {
-    if (request.method !== 'POST') return json({ error: 'method' }, 405);
-    return json({ role: auth.role });
+  if (path === '/api/auth') return json({ role: auth.role });
+  if (isBackup) {
+    if (auth.role !== 'edit') return json({ error: 'forbidden' }, 403);
+    const token = crypto.randomUUID();
+    let locked = false;
+    let result;
+    try {
+      const lockResponse = await auth.stub.fetch('https://storage/backup/lock', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+      });
+      const lockData = await lockResponse.json();
+      if (lockResponse.status === 409) return json({ error: 'backup_in_progress' }, 409);
+      if (!lockResponse.ok || !lockData.record) throw new Error('backup_lock_failed');
+      locked = true;
+      const record = lockData.record;
+      if (!Number.isInteger(record.version) || record.version < 0 ||
+          !Number.isFinite(record.updatedAt) || !validTree(record.tree)) {
+        throw new Error('invalid_snapshot');
+      }
+      const serialized = JSON.stringify(record);
+      if (enc.encode(serialized).byteLength > 25 * 1024 * 1024) {
+        throw new Error('snapshot_too_large');
+      }
+      await env.GP_KV.put('tree', serialized);
+      result = json({
+        ok: true, destination: 'GP_KV', source: 'GiaPhaStorage',
+        version: record.version, updatedAt: record.updatedAt,
+        peopleCount: record.tree.people.length, rootsCount: record.tree.roots.length
+      });
+    } catch (error) {
+      result = json({ error: error.message === 'snapshot_too_large' ? 'snapshot_too_large' : 'backup_failed' }, 503);
+    } finally {
+      if (locked) {
+        try {
+          const release = await auth.stub.fetch('https://storage/backup/unlock', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+          });
+          if (!release.ok || !(await release.json()).released) result = json({ error: 'backup_lock_release_failed' }, 503);
+        } catch { result = json({ error: 'backup_lock_release_failed' }, 503); }
+      }
+    }
+    return result;
   }
   if (request.method === 'GET') {
     const response = await auth.stub.fetch('https://storage/tree' + url.search);
