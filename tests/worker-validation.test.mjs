@@ -104,3 +104,59 @@ test('rate limiting blocks attempts atomically at the configured threshold', asy
   assert.equal(attempts[7].locked, false);
   assert.equal(attempts[8].locked, true);
 });
+
+
+test('read-only diagnostics validates KV without touching Durable Objects or writing KV', async () => {
+  let writes = 0, reads = 0, doAccesses = 0;
+  const tree = { roots: [root('p1')], people: [person('p1')] };
+  const record = { version: 7, updatedAt: 123456, tree };
+  const env = {
+    EDIT_PASSWORD: 'test-edit-password',
+    GP_KV: {
+      get: async key => { reads++; assert.equal(key, 'tree'); return JSON.stringify(record); },
+      put: async () => { writes++; throw new Error('diagnostics must not write'); }
+    }
+  };
+  Object.defineProperty(env, 'GP_DO', { get() { doAccesses++; throw new Error('diagnostics must not access DO'); } });
+  const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
+    headers: { 'X-Password': encodeURIComponent('test-edit-password') }
+  }), env);
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.readOnly, true);
+  assert.equal(result.migrationReady, true);
+  assert.equal(result.peopleCount, 1);
+  assert.equal(result.rootsCount, 1);
+  assert.equal('tree' in result, false);
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+  assert.equal(doAccesses, 0);
+});
+
+test('read-only diagnostics rejects invalid KV data without exposing its contents', async () => {
+  const env = {
+    EDIT_PASSWORD: 'test-edit-password',
+    GP_KV: { get: async () => '{not-json-secret}' }
+  };
+  const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
+    headers: { 'X-Password': 'test-edit-password' }
+  }), env);
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.migrationReady, false);
+  assert.equal(result.reason, 'invalid_json');
+  assert.equal(JSON.stringify(result).includes('not-json-secret'), false);
+});
+
+test('read-only diagnostics requires edit password and GET method', async () => {
+  const env = {
+    EDIT_PASSWORD: 'test-edit-password',
+    GP_KV: { get: async () => null }
+  };
+  const denied = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree'), env);
+  assert.equal(denied.status, 401);
+  const wrongMethod = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
+    method: 'POST', headers: { 'X-Password': 'test-edit-password' }
+  }), env);
+  assert.equal(wrongMethod.status, 405);
+});
