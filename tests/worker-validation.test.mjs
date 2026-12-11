@@ -247,6 +247,12 @@ test('authenticated rollback snapshot copies latest DO record to KV without retu
   const doStorage = createMemoryStorage();
   const familyDO = new GiaPhaStorage({ storage: doStorage, blockConcurrencyWhile: fn => fn() }, { GP_KV: kv });
   await familyDO.ready;
+  const latestTree = { roots: [root('p1')], people: [person('p1'), person('p2', { parent: 'p1' })] };
+  const saved = await familyDO.fetch(new Request('https://storage/tree', {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ base: 9, tree: latestTree })
+  }));
+  assert.equal(saved.status, 200);
   const rate = new GiaPhaRateLimiter({ storage: createMemoryStorage() });
   const env = {
     VIEW_PASSWORD: 'view-secret', EDIT_PASSWORD: 'edit-secret', GP_KV: kv,
@@ -259,11 +265,12 @@ test('authenticated rollback snapshot copies latest DO record to KV without retu
   const result = await response.json();
   assert.equal(response.status, 200);
   assert.equal(result.ok, true);
-  assert.equal(result.version, 9);
-  assert.equal(result.peopleCount, 1);
+  assert.equal(result.version, 10);
+  assert.equal(result.peopleCount, 2);
   assert.equal('tree' in result, false);
   assert.equal(kv.writes, 1);
-  assert.deepEqual(JSON.parse(kv.value), record);
+  assert.equal(JSON.parse(kv.value).version, 10);
+  assert.deepEqual(JSON.parse(kv.value).tree, latestTree);
   assert.equal(doStorage.values.has('backupLock'), false);
 });
 
