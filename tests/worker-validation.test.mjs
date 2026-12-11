@@ -68,3 +68,39 @@ test('serializes concurrent writes and rejects the stale version', async () => {
   ]);
   assert.deepEqual([first.status, second.status].sort(), [200, 409]);
 });
+
+test('fails closed when legacy KV contains corrupt JSON', async () => {
+  const values = new Map();
+  const storage = {
+    get: async key => values.get(key),
+    put: async (key, value) => values.set(key, value),
+    transaction: async fn => fn({ get: async key => values.get(key), put: async (key, value) => values.set(key, value) })
+  };
+  const ctx = { storage, blockConcurrencyWhile: fn => fn() };
+  const object = new GiaPhaStorage(ctx, { GP_KV: { get: async () => '{broken-json' } });
+  await assert.rejects(object.ready, /invalid JSON/);
+  assert.equal(values.has('record'), false);
+});
+
+test('rate limiting blocks attempts atomically at the configured threshold', async () => {
+  const values = new Map();
+  const storage = {
+    get: async key => values.get(key),
+    put: async (key, value) => values.set(key, value),
+    delete: async key => values.delete(key),
+    transaction: async fn => fn({
+      get: async key => values.get(key),
+      put: async (key, value) => values.set(key, value)
+    })
+  };
+  const ctx = { storage, blockConcurrencyWhile: fn => fn() };
+  const object = new GiaPhaStorage(ctx, { GP_KV: { get: async () => null } });
+  await object.ready;
+  const attempts = [];
+  for (let i = 0; i < 9; i++) {
+    const response = await object.fetch(new Request('https://storage/rate/attempt?ip=test', { method: 'POST' }));
+    attempts.push(await response.json());
+  }
+  assert.equal(attempts[7].locked, false);
+  assert.equal(attempts[8].locked, true);
+});
