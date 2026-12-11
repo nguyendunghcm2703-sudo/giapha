@@ -20,7 +20,7 @@ App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạn
 2. Deploy phiên bản mới. Wrangler sẽ áp dụng migration `v1` để tạo SQLite-backed Durable Object class `GiaPhaStorage`.
 3. Lần gọi API đầu tiên khởi tạo DO và migrate bản ghi `tree` từ KV. Theo dõi log Worker; nếu migration báo lỗi dữ liệu, dừng lại và khôi phục/kiểm tra backup trước khi thử lại.
 4. Sau khi xác nhận app đọc/ghi bình thường, **không xoá KV cũ ngay**. Giữ nó như bản lưu dự phòng read-only trong giai đoạn kiểm chứng.
-5. Trước khi migration, dùng endpoint chỉ đọc GET /api/diagnostics/tree với header X-Password là mật khẩu sửa để kiểm tra dữ liệu KV. Endpoint chỉ trả về metadata và kết quả validator, không trả dữ liệu cá nhân; endpoint không gọi Durable Object và không ghi KV. Kết quả kiểm tra không thay thế bản sao lưu độc lập — nên vẫn duy trì một phương án backup riêng trước khi chuyển dữ liệu production.
+5. Trước khi migration, dùng endpoint chỉ đọc GET /api/diagnostics/tree với header X-Diagnostics-Token là token diagnostics để kiểm tra dữ liệu KV. Endpoint chỉ trả về metadata và kết quả validator, không trả dữ liệu cá nhân; endpoint không gọi Durable Object và không ghi KV. Kết quả kiểm tra không thay thế bản sao lưu độc lập — nên vẫn duy trì một phương án backup riêng trước khi chuyển dữ liệu production.
 
 ## Bảo vệ dữ liệu trên thiết bị
 
@@ -32,7 +32,7 @@ App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạn
 
 ## Rate limit
 
-Số lần nhập sai được lưu trong Durable Object và cập nhật bằng transaction, tránh race do nhiều request cùng lúc. Ngưỡng hiện tại: 8 lần trong 10 phút theo IP.
+Số lần nhập sai được lưu trong Durable Object riêng GiaPhaRateLimiter và cập nhật bằng transaction. Class này không có quyền truy cập KV gia phả. Chỉ sau khi mật khẩu hợp lệ, Worker mới lấy GP_DO — class có thể khởi tạo migration KV → DO.
 
 ## Phát triển và kiểm thử
 
@@ -52,7 +52,20 @@ Trong Lịch Việt bản cũ: Cài đặt → Sao lưu → Xuất file JSON. Tr
 
 ## Kiểm tra tương thích dữ liệu trước migration
 
-- Endpoint GET /api/diagnostics/tree yêu cầu mật khẩu sửa qua header X-Password.
+- Endpoint GET /api/diagnostics/tree yêu cầu secret DIAGNOSTICS_TOKEN qua header X-Diagnostics-Token.
 - Endpoint chỉ đọc khóa tree trong GP_KV, không gọi Durable Object, không ghi KV và không trả về tên/ngày sinh/nội dung cây.
 - Báo cáo gồm trạng thái JSON, metadata record, số người, số nhánh và kết quả validTree.
 - Chỉ chạy endpoint sau khi phiên bản chứa endpoint đã được triển khai. Không dùng kết quả này làm bằng chứng backup; đây chỉ là bước kiểm tra tương thích.
+
+
+## Rollback và khôi phục sau migration
+
+KV chỉ là nguồn dữ liệu legacy; sau khi GiaPhaStorage được khởi tạo, mọi chỉnh sửa mới nằm trong Durable Object. Vì vậy, không được rollback đơn giản bằng cách deploy lại Worker cũ: KV có thể đã cũ và làm mất các thay đổi sau migration.
+
+Trước khi migration production cần có bản backup độc lập, được lưu an toàn ngoài Worker/KV. Nếu cần quay lại phiên bản KV:
+1. Tạm dừng thao tác sửa dữ liệu trong app.
+2. Xuất bản ghi mới nhất từ nguồn Durable Object bằng quy trình backup đã được kiểm thử và bảo vệ bằng quyền quản trị.
+3. Khôi phục bản ghi đó vào KV, rồi xác minh version, số lượng bản ghi và tính hợp lệ.
+4. Chỉ sau khi xác minh mới deploy Worker KV cũ; giữ nguyên bản backup DO để có thể phục hồi lại.
+
+PR này chưa cung cấp một luồng export/restore Durable Object đã được kiểm thử đầu-cuối. Do đó, không xem rollback về Worker KV cũ là an toàn cho đến khi có quy trình backup/restore được triển khai và kiểm chứng riêng.
