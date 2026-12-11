@@ -19,7 +19,7 @@ App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạn
 1. Giữ nguyên KV namespace hiện tại (`GP_KV`) và ba Cloudflare Secrets `VIEW_PASSWORD`, `EDIT_PASSWORD`, `DIAGNOSTICS_TOKEN`.
 2. Deploy phiên bản mới. Wrangler sẽ áp dụng migration `v1` để tạo SQLite-backed Durable Object class `GiaPhaStorage` và `v2` để tạo class `GiaPhaRateLimiter` tách biệt.
 3. Lần gọi API đầu tiên khởi tạo DO và migrate bản ghi `tree` từ KV. Theo dõi log Worker; nếu migration báo lỗi dữ liệu, dừng lại và khôi phục/kiểm tra backup trước khi thử lại.
-4. Sau khi xác nhận app đọc/ghi bình thường, **không xoá KV cũ ngay**. Giữ nó như bản lưu dự phòng read-only trong giai đoạn kiểm chứng.
+4. Sau khi xác nhận app đọc/ghi bình thường, **không xoá KV namespace cũ** vì nó là đích rollback. Tuy nhiên, KV sẽ trở nên cũ ngay khi có lần ghi đầu tiên vào Durable Object; không coi KV là bản backup hiện hành trừ khi vừa chạy thành công thao tác snapshot rollback ở phần dưới.
 5. Trước khi migration, dùng endpoint chỉ đọc GET /api/diagnostics/tree với header X-Diagnostics-Token là token diagnostics để kiểm tra dữ liệu KV. Endpoint chỉ trả về metadata và kết quả validator, không trả dữ liệu cá nhân; endpoint không gọi Durable Object và không ghi KV. Kết quả kiểm tra không thay thế bản sao lưu độc lập — nên vẫn duy trì một phương án backup riêng trước khi chuyển dữ liệu production.
 
 ## Bảo vệ dữ liệu trên thiết bị
