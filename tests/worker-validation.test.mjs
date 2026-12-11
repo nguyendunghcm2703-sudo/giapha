@@ -185,7 +185,7 @@ test('failed authentication never accesses migration-capable GP_DO', async () =>
   const rate = new GiaPhaRateLimiter({ storage: rateStorage });
   const env = {
     VIEW_PASSWORD: 'view-secret', EDIT_PASSWORD: 'edit-secret', GP_KV: { get: async () => null },
-    GP_RATE: { idFromName: () => 'rate-id', get: () => ({ fetch: async req => { rateCalls++; return rate.fetch(req); } }) }
+    GP_RATE: { idFromName: () => 'rate-id', get: () => ({ fetch: async (url, init) => { rateCalls++; return rate.fetch(new Request(url, init)); } }) }
   };
   Object.defineProperty(env, 'GP_DO', { get() { doAccesses++; throw new Error('must not initialize genealogy DO'); } });
   const response = await worker.default.fetch(new Request('https://example.test/api/auth', {
