@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../worker.js', import.meta.url), 'utf8');
 const worker = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-const { validTree, GiaPhaStorage } = worker;
+const { validTree, GiaPhaStorage, GiaPhaRateLimiter } = worker;
 
 const person = (id, extra = {}) => ({
   id, name: id, sex: 'm', note: '', bd: null, bm: null, by: null,
@@ -94,8 +94,7 @@ test('rate limiting blocks attempts atomically at the configured threshold', asy
     })
   };
   const ctx = { storage, blockConcurrencyWhile: fn => fn() };
-  const object = new GiaPhaStorage(ctx, { GP_KV: { get: async () => null } });
-  await object.ready;
+  const object = new GiaPhaRateLimiter(ctx);
   const attempts = [];
   for (let i = 0; i < 9; i++) {
     const response = await object.fetch(new Request('https://storage/rate/attempt?ip=test', { method: 'POST' }));
@@ -111,7 +110,7 @@ test('read-only diagnostics validates KV without touching Durable Objects or wri
   const tree = { roots: [root('p1')], people: [person('p1')] };
   const record = { version: 7, updatedAt: 123456, tree };
   const env = {
-    EDIT_PASSWORD: 'test-edit-password',
+    DIAGNOSTICS_TOKEN: 'test-diagnostics-token',
     GP_KV: {
       get: async key => { reads++; assert.equal(key, 'tree'); return JSON.stringify(record); },
       put: async () => { writes++; throw new Error('diagnostics must not write'); }
@@ -119,7 +118,7 @@ test('read-only diagnostics validates KV without touching Durable Objects or wri
   };
   Object.defineProperty(env, 'GP_DO', { get() { doAccesses++; throw new Error('diagnostics must not access DO'); } });
   const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    headers: { 'X-Password': encodeURIComponent('test-edit-password') }
+    headers: { 'X-Diagnostics-Token': encodeURIComponent('test-diagnostics-token') }
   }), env);
   const result = await response.json();
   assert.equal(response.status, 200);
@@ -135,11 +134,11 @@ test('read-only diagnostics validates KV without touching Durable Objects or wri
 
 test('read-only diagnostics rejects invalid KV data without exposing its contents', async () => {
   const env = {
-    EDIT_PASSWORD: 'test-edit-password',
+    DIAGNOSTICS_TOKEN: 'test-diagnostics-token',
     GP_KV: { get: async () => '{not-json-secret}' }
   };
   const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    headers: { 'X-Password': 'test-edit-password' }
+    headers: { 'X-Diagnostics-Token': 'test-diagnostics-token' }
   }), env);
   const result = await response.json();
   assert.equal(response.status, 200);
@@ -148,15 +147,51 @@ test('read-only diagnostics rejects invalid KV data without exposing its content
   assert.equal(JSON.stringify(result).includes('not-json-secret'), false);
 });
 
-test('read-only diagnostics requires edit password and GET method', async () => {
+test('read-only diagnostics requires diagnostics token and GET method', async () => {
   const env = {
-    EDIT_PASSWORD: 'test-edit-password',
+    DIAGNOSTICS_TOKEN: 'test-diagnostics-token',
     GP_KV: { get: async () => null }
   };
   const denied = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree'), env);
   assert.equal(denied.status, 401);
   const wrongMethod = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    method: 'POST', headers: { 'X-Password': 'test-edit-password' }
+    method: 'POST', headers: { 'X-Diagnostics-Token': 'test-diagnostics-token' }
   }), env);
   assert.equal(wrongMethod.status, 405);
+});
+
+
+test('rate limiter never reads or migrates genealogy KV', async () => {
+  const values = new Map();
+  const storage = {
+    get: async key => values.get(key), put: async (key, value) => values.set(key, value),
+    delete: async key => values.delete(key),
+    transaction: async fn => fn({ get: async key => values.get(key), put: async (key, value) => values.set(key, value) })
+  };
+  const object = new GiaPhaRateLimiter({ storage });
+  const response = await object.fetch(new Request('https://rate/rate/attempt?ip=test', { method: 'POST' }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).fails, 1);
+});
+
+test('failed authentication never accesses migration-capable GP_DO', async () => {
+  let rateCalls = 0, doAccesses = 0;
+  const rateValues = new Map();
+  const rateStorage = {
+    get: async key => rateValues.get(key), put: async (key, value) => rateValues.set(key, value),
+    delete: async key => rateValues.delete(key),
+    transaction: async fn => fn({ get: async key => rateValues.get(key), put: async (key, value) => rateValues.set(key, value) })
+  };
+  const rate = new GiaPhaRateLimiter({ storage: rateStorage });
+  const env = {
+    VIEW_PASSWORD: 'view-secret', EDIT_PASSWORD: 'edit-secret', GP_KV: { get: async () => null },
+    GP_RATE: { idFromName: () => 'rate-id', get: () => ({ fetch: async req => { rateCalls++; return rate.fetch(req); } }) }
+  };
+  Object.defineProperty(env, 'GP_DO', { get() { doAccesses++; throw new Error('must not initialize genealogy DO'); } });
+  const response = await worker.default.fetch(new Request('https://example.test/api/auth', {
+    method: 'POST', headers: { 'X-Password': 'wrong-password' }
+  }), env);
+  assert.equal(response.status, 401);
+  assert.equal(rateCalls, 1);
+  assert.equal(doAccesses, 0);
 });
