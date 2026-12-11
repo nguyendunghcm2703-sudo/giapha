@@ -164,28 +164,19 @@ export class GiaPhaStorage {
   async fetch(request) {
     await this.ready;
     const url = new URL(request.url);
-    if (url.pathname === '/rate/check' && request.method === 'GET') {
+    if (url.pathname === '/rate/attempt' && request.method === 'POST') {
       const ip = url.searchParams.get('ip') || 'unknown';
       const key = 'fail:' + ip;
-      const item = await this.ctx.storage.get(key);
-      if (!item || Date.now() - item.startedAt >= FAIL_WINDOW_MS) {
-        if (item) await this.ctx.storage.delete(key);
-        return json({ fails: 0 });
-      }
-      return json({ fails: item.count });
-    }
-    if (url.pathname === '/rate/fail' && request.method === 'POST') {
-      const ip = url.searchParams.get('ip') || 'unknown';
-      const key = 'fail:' + ip;
-      const count = await this.ctx.storage.transaction(async tx => {
+      const result = await this.ctx.storage.transaction(async tx => {
         const item = await tx.get(key);
         const current = item && Date.now() - item.startedAt < FAIL_WINDOW_MS
           ? item : { count: 0, startedAt: Date.now() };
+        if (current.count >= FAIL_LIMIT) return { locked: true, fails: current.count };
         const next = { count: current.count + 1, startedAt: current.startedAt };
         await tx.put(key, next);
-        return next.count;
+        return { locked: false, fails: next.count };
       });
-      return json({ fails: count });
+      return json(result);
     }
     if (url.pathname === '/rate/reset' && request.method === 'POST') {
       const ip = url.searchParams.get('ip') || 'unknown';
@@ -229,12 +220,12 @@ async function authenticate(request, env) {
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const id = env.GP_DO.idFromName('giapha-global-v1');
   const stub = env.GP_DO.get(id);
-  let rate;
+  let attempt;
   try {
-    rate = await stub.fetch('https://storage/rate/check?ip=' + encodeURIComponent(ip));
+    const response = await stub.fetch('https://storage/rate/attempt?ip=' + encodeURIComponent(ip), { method: 'POST' });
+    attempt = await response.json();
   } catch { return { error: json({ error: 'storage' }, 503) }; }
-  const { fails = 0 } = await rate.json();
-  if (fails >= FAIL_LIMIT) return { error: json({ error: 'locked' }, 429) };
+  if (attempt.locked) return { error: json({ error: 'locked' }, 429) };
 
   let pw = request.headers.get('X-Password') || '';
   try { pw = decodeURIComponent(pw); } catch { /* keep raw value */ }
@@ -245,8 +236,6 @@ async function authenticate(request, env) {
     return { role: edit ? 'edit' : 'view', stub };
   }
   await sleep(350);
-  try { await stub.fetch('https://storage/rate/fail?ip=' + encodeURIComponent(ip), { method: 'POST' }); }
-  catch { return { error: json({ error: 'storage' }, 503) }; }
   return { error: json({ error: 'password' }, 401) };
 }
 
