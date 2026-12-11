@@ -16,7 +16,7 @@ test('diagnostics reads and validates KV without writes or Durable Object access
   let reads = 0, writes = 0, doAccesses = 0;
   const record = { version: 3, updatedAt: 12345, tree: { roots: [root('p1')], people: [person('p1')] } };
   const env = {
-    EDIT_PASSWORD: 'test-edit-password',
+    DIAGNOSTICS_TOKEN: 'test-diagnostics-token',
     GP_KV: {
       get: async key => { reads++; assert.equal(key, 'tree'); return JSON.stringify(record); },
       put: async () => { writes++; throw new Error('must remain read-only'); }
@@ -24,7 +24,7 @@ test('diagnostics reads and validates KV without writes or Durable Object access
   };
   Object.defineProperty(env, 'GP_DO', { get() { doAccesses++; throw new Error('must not access DO'); } });
   const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    headers: { 'X-Password': encodeURIComponent('test-edit-password') }
+    headers: { 'X-Diagnostics-Token': encodeURIComponent('test-diagnostics-token') }
   }), env);
   const result = await response.json();
   assert.equal(response.status, 200);
@@ -39,9 +39,9 @@ test('diagnostics reads and validates KV without writes or Durable Object access
 });
 
 test('diagnostics reports corrupt JSON without revealing its contents', async () => {
-  const env = { EDIT_PASSWORD: 'test-edit-password', GP_KV: { get: async () => '{private-data}' } };
+  const env = { DIAGNOSTICS_TOKEN: 'test-diagnostics-token', GP_KV: { get: async () => '{private-data}' } };
   const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    headers: { 'X-Password': 'test-edit-password' }
+    headers: { 'X-Diagnostics-Token': 'test-diagnostics-token' }
   }), env);
   const result = await response.json();
   assert.equal(response.status, 200);
@@ -51,11 +51,11 @@ test('diagnostics reports corrupt JSON without revealing its contents', async ()
 });
 
 test('diagnostics requires edit password and GET method', async () => {
-  const env = { EDIT_PASSWORD: 'test-edit-password', GP_KV: { get: async () => null } };
+  const env = { DIAGNOSTICS_TOKEN: 'test-diagnostics-token', GP_KV: { get: async () => null } };
   const denied = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree'), env);
   assert.equal(denied.status, 401);
   const wrongMethod = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
-    method: 'POST', headers: { 'X-Password': 'test-edit-password' }
+    method: 'POST', headers: { 'X-Diagnostics-Token': 'test-diagnostics-token' }
   }), env);
   assert.equal(wrongMethod.status, 405);
 });
