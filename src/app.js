@@ -908,14 +908,29 @@
       '<label class="set-line sw"><span>Chế độ sửa</span><input type="checkbox" data-set="edit"' + (e ? ' checked' : '') + '></label>' +
       '<p class="note">Cần mật khẩu sửa. Mọi thay đổi được lưu lên máy chủ ngay, người khác mở app sẽ thấy sau khi cập nhật.</p>' +
       (e ? '<div class="btns"><button class="btn danger" data-act="wipe">Xoá toàn bộ gia phả</button></div>' : '') + '</section>';
-    html += '<section class="card"><h2>Sao lưu</h2><div class="btns"><button class="btn" data-act="export">Xuất file JSON</button>' + (e ? '<button class="btn" data-act="import">Nhập từ file</button>' : '') + '</div>' +
-      '<p class="note">File xuất ra không được mã hoá. Hãy giữ riêng tư, đừng đưa lên GitHub hay nơi công khai. Nhập file được cả bản sao lưu từ Lịch Việt.</p></section>';
+    html += '<section class="card"><h2>Sao lưu</h2><div class="btns"><button class="btn" data-act="export">Xuất file JSON</button>' + (e ? '<button class="btn" data-act="import">Nhập từ file</button><button class="btn" data-act="backupKv">Cập nhật bản sao lưu rollback</button>' : '') + '</div>' +
+      '<p class="note">File xuất ra không được mã hoá. Hãy giữ riêng tư, đừng đưa lên GitHub hay nơi công khai. Nhập file được cả bản sao lưu từ Lịch Việt. Bản sao lưu rollback trên máy chủ chỉ dành cho người có quyền sửa; thao tác sẽ tạm khoá ghi trong thời gian chụp snapshot.</p></section>';
     html += '<section class="card"><h2>Thiết bị này</h2><div class="btns"><button class="btn danger" data-act="forget">Khoá và xoá dữ liệu trên máy này</button></div>' +
       '<p class="note">Xoá bản lưu và mật khẩu đã nhớ trên máy này. Lần sau phải nhập lại mật khẩu. Dữ liệu trên máy chủ không bị ảnh hưởng.</p></section>';
     html += '<section class="card"><h2>Ứng dụng</h2><div class="set-line"><span>Phiên bản</span><span>' + esc(APP_VERSION) + '</span></div>' +
       '<div class="btns"><button class="btn" data-act="checkApp">Kiểm tra bản mới</button>' + (state.installEvt ? '<button class="btn primary" data-act="install">Cài lên màn hình chính</button>' : '') + '</div></section>';
     $('#view').innerHTML = html;
   }
+  function backupKvSnapshot() {
+    if (needEdit()) return;
+    if (state.dirty || state.saving) { toast('Hãy lưu hết thay đổi trước khi tạo snapshot.'); return; }
+    if (!confirm('Tạo snapshot rollback mới nhất trên máy chủ? Trong vài giây, các thiết bị sẽ tạm thời không thể lưu thay đổi.')) return;
+    api('POST', '/api/admin/backup-to-kv', state.editPw).then(function (r) {
+      if (r.status === 200 && r.data.ok) {
+        toast('Đã cập nhật snapshot rollback — phiên bản ' + r.data.version);
+      } else if (r.status === 409 || r.status === 423) {
+        toast('Đang có thao tác sao lưu khác. Hãy thử lại sau.');
+      } else {
+        toast('Không tạo được snapshot. Hãy thử lại khi mạng ổn định.');
+      }
+    }).catch(function () { toast('Không kết nối được máy chủ để tạo snapshot.'); });
+  }
+
   function exportData() {
     var obj = { app: 'giapha', exportedAt: new Date().toISOString(), tree: state.tree };
     var blob = new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' });
@@ -1045,6 +1060,7 @@
       case 'refresh': refresh(true); break;
       case 'retry': push(); break;
       case 'export': exportData(); break;
+      case 'backupKv': backupKvSnapshot(); break;
       case 'import': $('#importFile').click(); break;
       case 'wipe': wipeTree(); break;
       case 'forget': forgetDevice(); break;
