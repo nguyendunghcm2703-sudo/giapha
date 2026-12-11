@@ -195,3 +195,91 @@ test('failed authentication never accesses migration-capable GP_DO', async () =>
   assert.equal(rateCalls, 1);
   assert.equal(doAccesses, 0);
 });
+
+
+function createMemoryStorage() {
+  const values = new Map();
+  const tx = {
+    get: async key => values.get(key),
+    put: async (key, value) => values.set(key, value),
+    delete: async key => values.delete(key)
+  };
+  return {
+    values,
+    get: tx.get, put: tx.put, delete: tx.delete,
+    transaction: async fn => fn(tx)
+  };
+}
+
+test('backup snapshot lock pauses writes and can be released', async () => {
+  const storage = createMemoryStorage();
+  const record = { version: 4, updatedAt: 456, tree: { roots: [root('p1')], people: [person('p1')] } };
+  const object = new GiaPhaStorage({ storage, blockConcurrencyWhile: fn => fn() }, {
+    GP_KV: { get: async () => JSON.stringify(record) }
+  });
+  await object.ready;
+  const lock = await object.fetch(new Request('https://storage/backup/lock', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'backup-token-123456789' })
+  }));
+  assert.equal(lock.status, 200);
+  const put = await object.fetch(new Request('https://storage/tree', {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ base: 4, tree: { roots: [root('p1')], people: [person('p1')] } })
+  }));
+  assert.equal(put.status, 423);
+  const unlock = await object.fetch(new Request('https://storage/backup/unlock', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'backup-token-123456789' })
+  }));
+  assert.equal((await unlock.json()).released, true);
+  const after = await object.fetch(new Request('https://storage/tree', {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ base: 4, tree: { roots: [root('p1')], people: [person('p1')] } })
+  }));
+  assert.equal(after.status, 200);
+});
+
+test('authenticated rollback snapshot copies latest DO record to KV without returning family data', async () => {
+  const record = { version: 9, updatedAt: 987654, tree: { roots: [root('p1')], people: [person('p1')] } };
+  const kv = { value: JSON.stringify(record), writes: 0,
+    get: async () => kv.value,
+    put: async (key, value) => { assert.equal(key, 'tree'); kv.value = value; kv.writes++; }
+  };
+  const doStorage = createMemoryStorage();
+  const familyDO = new GiaPhaStorage({ storage: doStorage, blockConcurrencyWhile: fn => fn() }, { GP_KV: kv });
+  await familyDO.ready;
+  const rate = new GiaPhaRateLimiter({ storage: createMemoryStorage() });
+  const env = {
+    VIEW_PASSWORD: 'view-secret', EDIT_PASSWORD: 'edit-secret', GP_KV: kv,
+    GP_RATE: { idFromName: () => 'rate', get: () => ({ fetch: (url, init) => rate.fetch(new Request(url, init)) }) },
+    GP_DO: { idFromName: () => 'family', get: () => ({ fetch: (url, init) => familyDO.fetch(new Request(url, init)) }) }
+  };
+  const response = await worker.default.fetch(new Request('https://app.test/api/admin/backup-to-kv', {
+    method: 'POST', headers: { 'X-Password': 'edit-secret' }
+  }), env);
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.ok, true);
+  assert.equal(result.version, 9);
+  assert.equal(result.peopleCount, 1);
+  assert.equal('tree' in result, false);
+  assert.equal(kv.writes, 1);
+  assert.deepEqual(JSON.parse(kv.value), record);
+  assert.equal(doStorage.values.has('backupLock'), false);
+});
+
+test('rollback snapshot endpoint rejects view-only role and does not write KV', async () => {
+  const kv = { writes: 0, get: async () => null, put: async () => { kv.writes++; } };
+  const rate = new GiaPhaRateLimiter({ storage: createMemoryStorage() });
+  let doAccesses = 0;
+  const env = {
+    VIEW_PASSWORD: 'view-secret', EDIT_PASSWORD: 'edit-secret', GP_KV: kv,
+    GP_RATE: { idFromName: () => 'rate', get: () => ({ fetch: (url, init) => rate.fetch(new Request(url, init)) }) },
+    GP_DO: { idFromName: () => 'family', get: () => { doAccesses++; return { fetch: async () => new Response('{}') }; } }
+  };
+  const response = await worker.default.fetch(new Request('https://app.test/api/admin/backup-to-kv', {
+    method: 'POST', headers: { 'X-Password': 'view-secret' }
+  }), env);
+  assert.equal(response.status, 403);
+  assert.equal(kv.writes, 0);
+  assert.equal(doAccesses, 1);
+});
