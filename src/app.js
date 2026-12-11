@@ -947,6 +947,7 @@
   }
   function forgetDevice() {
     if (!confirm('Khoá app và xoá dữ liệu gia phả đã lưu trên máy này?')) return;
+    cacheWriteSeq++; // ngăn tác vụ mã hoá đang chờ ghi cache trở lại sau khi xoá
     [KEY_CACHE, LEGACY_CACHE, 'gp_ok_v1', 'gp_pw_v1', KEY_COL].forEach(LS.del);
     state.tree = emptyTree(); state.version = 0; state.loaded = false; state.viewPw = null; state.edit = false; state.editPw = null;
     state.dirty = false; state.collapsed = {}; state.seeded = false; state.tsel = null; state.troot = null; state.locked = true; state.tab = 'tree';
