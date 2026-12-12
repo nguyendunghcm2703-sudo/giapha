@@ -247,7 +247,9 @@
     state.locked = true; render();
   }
 
-  function persistTree() { state.rev++; state.dirty = true; saveCache(); push(); }
+  // Không ghi thay đổi chưa được máy chủ xác nhận vào cache offline.
+  // Nếu tab đóng khi chưa lưu, cache vẫn giữ bản đồng bộ gần nhất thay vì giả làm bản mới nhất.
+  function persistTree() { state.rev++; state.dirty = true; push(); }
   function push() {
     if (!state.edit || !state.editPw || !state.dirty) return;
     if (state.saving) return;
@@ -256,10 +258,10 @@
     api('PUT', '/api/tree', state.editPw, { base: state.version, tree: state.tree }).then(function (r) {
       state.saving = false;
       if (r.status === 200) {
-        state.version = r.data.version; state.offline = false; saveCache();
+        state.version = r.data.version; state.offline = false;
         state.dirty = state.rev !== rev;
-        updateStatus();
         if (state.dirty) push();
+        else saveCache(); // chỉ cache bản đã được máy chủ xác nhận
         return;
       }
       if (r.status === 409) {
