@@ -223,7 +223,8 @@ test('backup snapshot lease can be renewed only by its active token', async () =
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
   }));
   assert.equal(lock.status, 200);
-  const originalExpiry = storage.values.get('backupLock').expiresAt;
+  const originalExpiry = Date.now() + 1000;
+  storage.values.set('backupLock', { token, expiresAt: originalExpiry });
 
   const denied = await object.fetch(new Request('https://storage/backup/renew', {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -236,7 +237,7 @@ test('backup snapshot lease can be renewed only by its active token', async () =
   }));
   assert.equal(renewed.status, 200);
   assert.equal((await renewed.json()).renewed, true);
-  assert.ok(storage.values.get('backupLock').expiresAt >= originalExpiry);
+  assert.ok(storage.values.get('backupLock').expiresAt > originalExpiry);
 });
 
 test('backup snapshot lock pauses writes and can be released', async () => {
