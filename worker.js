@@ -147,7 +147,7 @@ export class GiaPhaStorage {
       if (!env.GP_KV) throw new Error('Missing legacy GP_KV binding');
       const raw = await env.GP_KV.get('tree');
       let record = { version: 0, updatedAt: 0, tree: emptyTree() };
-      if (raw) {
+      if (raw !== null) {
         let parsed;
         try { parsed = JSON.parse(raw); }
         catch { throw new Error('Legacy KV tree contains invalid JSON; restore a backup before migration'); }
@@ -333,11 +333,12 @@ async function handleTreeDiagnostics(request, env) {
   }
 
   const raw = await env.GP_KV.get('tree');
-  if (!raw) {
+  if (raw === null) {
     return json({
       readOnly: true, source: 'GP_KV', recordFound: false, jsonValid: true,
-      treeShapeValid: true, recordMetadataValid: true, migrationReady: true,
-      version: 0, updatedAt: 0, peopleCount: 0, rootsCount: 0, validator: 'pass'
+      treeShapeValid: false, recordMetadataValid: false, migrationReady: false,
+      version: null, updatedAt: null, peopleCount: null, rootsCount: null,
+      validator: 'not_run', reason: 'missing_record'
     });
   }
 
