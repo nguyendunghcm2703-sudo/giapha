@@ -8,6 +8,7 @@ const MAX_PEOPLE = 5000;
 const MAX_ROOTS = 200;
 const FAIL_LIMIT = 8;
 const FAIL_WINDOW_MS = 10 * 60 * 1000;
+const BACKUP_LOCK_TTL_MS = 5 * 60 * 1000;
 
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
   status,
@@ -193,10 +194,24 @@ export class GiaPhaStorage {
         const currentLock = await tx.get('backupLock');
         if (currentLock && currentLock.expiresAt > Date.now()) return { busy: true };
         const record = await tx.get('record');
-        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + 60_000 });
+        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + BACKUP_LOCK_TTL_MS });
         return { busy: false, record };
       });
       return result.busy ? json({ error: 'backup_in_progress' }, 409) : json({ record: result.record });
+    }
+    if (url.pathname === '/backup/renew' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || typeof body.token !== 'string' || body.token.length < 20 || body.token.length > 100) {
+        return json({ error: 'bad_token' }, 400);
+      }
+      const renewed = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (!currentLock || currentLock.token !== body.token || currentLock.expiresAt <= Date.now()) return false;
+        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + BACKUP_LOCK_TTL_MS });
+        return true;
+      });
+      return renewed ? json({ renewed: true }) : json({ error: 'backup_lock_lost' }, 409);
     }
     if (url.pathname === '/backup/unlock' && request.method === 'POST') {
       let body;
@@ -388,6 +403,10 @@ async function handleApi(request, env, url) {
       if (enc.encode(serialized).byteLength > 25 * 1024 * 1024) {
         throw new Error('snapshot_too_large');
       }
+      const renewResponse = await auth.stub.fetch('https://storage/backup/renew', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+      });
+      if (!renewResponse.ok) throw new Error('backup_lock_lost');
       await env.GP_KV.put('tree', serialized);
       result = json({
         ok: true, destination: 'GP_KV', source: 'GiaPhaStorage',
