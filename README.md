@@ -80,6 +80,6 @@ Khi Durable Object đã là nguồn dữ liệu chuẩn, người có quyền s�
 4. ghi nguyên record (gồm version, updatedAt và tree) vào khóa KV `tree`;
 5. gỡ khóa ghi trong khối `finally`.
 
-Endpoint `POST /api/admin/backup-to-kv` không trả nội dung gia phả, chỉ trả metadata snapshot. Nếu tiến trình bị gián đoạn trước khi gỡ khóa, khóa tự hết hạn sau 60 giây. KV có tính nhất quán lan truyền, vì vậy hãy chờ ít nhất vài phút sau khi snapshot thành công trước khi chuyển traffic về Worker KV cũ. Duy trì bản backup độc lập; snapshot KV không thay thế backup ngoài hệ thống.
+Endpoint `POST /api/admin/backup-to-kv` không trả nội dung gia phả, chỉ trả metadata snapshot. Nếu tiến trình bị gián đoạn trước khi gỡ khóa, khóa có thời hạn 5 phút và được gia hạn ngay trước khi ghi snapshot; nếu tiến trình bị gián đoạn, khóa tự hết hạn sau tối đa 5 phút. KV có tính nhất quán lan truyền, vì vậy hãy chờ ít nhất vài phút sau khi snapshot thành công trước khi chuyển traffic về Worker KV cũ. Duy trì bản backup độc lập; snapshot KV không thay thế backup ngoài hệ thống.
 
 Trước khi rollback, tạm dừng người dùng chỉnh sửa, tạo snapshot mới nhất, chờ KV lan truyền, rồi mới chuyển Worker về phiên bản KV. Sau khi rollback, xác minh phiên bản và số lượng người/nhánh qua diagnostics. Không xoá Durable Object hoặc bản backup độc lập trong quá trình này.
