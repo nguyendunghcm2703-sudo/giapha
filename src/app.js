@@ -265,13 +265,23 @@
         return;
       }
       if (r.status === 409) {
-        applyServer(r.data); state.dirty = false; state.tsel = null;
-        toast('Gia phả vừa được cập nhật ở nơi khác. Đã tải bản mới nhất, hãy làm lại thay đổi vừa rồi.');
+        if (state.rev !== rev) {
+          // Có chỉnh sửa mới hơn phát sinh trong lúc request đang chờ.
+          // Giữ nguyên bản local để người dùng có thể xuất và đối chiếu; không tự ghi đè bản remote.
+          state.version = r.data.version;
+          state.edit = false; state.editPw = null; state.dirty = true;
+          toast('Có xung đột đồng bộ và còn thay đổi mới trên máy này. Hãy xuất file gia phả để giữ lại trước khi tải bản mới nhất.');
+        } else {
+          applyServer(r.data); state.dirty = false; state.tsel = null;
+          toast('Gia phả vừa được cập nhật ở nơi khác. Đã tải bản mới nhất, hãy làm lại thay đổi vừa rồi.');
+        }
         render(); return;
       }
       if (r.status === 401 || r.status === 403) {
-        state.edit = false; state.editPw = null; state.dirty = false;
-        toast('Mật khẩu sửa không còn đúng. Đã tắt chế độ sửa, thay đổi cuối chưa được lưu.');
+        // Không xoá cờ dirty: dữ liệu chưa được máy chủ xác nhận vẫn còn trong bộ nhớ hiện tại.
+        // Tắt quyền sửa nhưng giữ dữ liệu để người dùng xuất file trước khi tải lại.
+        state.edit = false; state.editPw = null;
+        toast('Mật khẩu sửa không còn hợp lệ. Thay đổi chưa lưu vẫn còn trên máy này; hãy xuất file gia phả trước khi tải lại.');
         render(); return;
       }
       toast(r.status === 413 ? 'Dữ liệu quá lớn, không lưu được.' : r.status === 429 ? errText(r) : 'Chưa lưu được lên máy chủ. Bấm “Chưa lưu” để thử lại.');
