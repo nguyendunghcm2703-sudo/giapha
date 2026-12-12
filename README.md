@@ -10,7 +10,7 @@ App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạn
 - `GP_KV` là nguồn dữ liệu cũ và chỉ được đọc một lần khi Durable Object khởi tạo lần đầu.
 - `GiaPhaStorage` (Durable Object, ID cố định) là nguồn dữ liệu chuẩn sau migration.
 - Mọi lần đọc/ghi gia phả đi qua cùng một Durable Object. Ghi dữ liệu dùng transaction và so sánh `base` trong transaction, tránh hai thiết bị cùng ghi đè nhau.
-- Nếu dữ liệu KV cũ bị lỗi JSON hoặc không qua kiểm tra toàn vẹn, migration dừng với lỗi máy chủ; **không tự tạo gia phả rỗng và không ghi đè dữ liệu cũ**.
+- Nếu khóa `tree` không tồn tại, migration khởi tạo gia phả rỗng (chỉ phù hợp với lần cài mới có chủ đích). Nếu khóa tồn tại nhưng rỗng, JSON lỗi hoặc không qua kiểm tra toàn vẹn, migration dừng với lỗi máy chủ; **không tự tạo gia phả rỗng và không ghi đè dữ liệu cũ**.
 - Giới hạn body được kiểm tra theo số byte thực đọc, không phụ thuộc riêng header `Content-Length`.
 - Backend kiểm tra ID duy nhất, liên kết cha/con và vợ/chồng, nhánh gốc, ngày tháng và vòng lặp phả hệ.
 
@@ -54,7 +54,7 @@ Trong Lịch Việt bản cũ: Cài đặt → Sao lưu → Xuất file JSON. Tr
 
 - Endpoint GET /api/diagnostics/tree yêu cầu secret DIAGNOSTICS_TOKEN qua header X-Diagnostics-Token.
 - Endpoint chỉ đọc khóa tree trong GP_KV, không gọi Durable Object, không ghi KV và không trả về tên/ngày sinh/nội dung cây.
-- Báo cáo gồm trạng thái JSON, metadata record, số người, số nhánh và kết quả validTree.
+- Báo cáo gồm trạng thái JSON, metadata record, số người, số nhánh và kết quả validTree. Nếu khóa `tree` bị thiếu, diagnostics trả `migrationReady: false` với `reason: missing_record`; nếu khóa tồn tại nhưng rỗng, trả `invalid_json`.
 - Chỉ chạy endpoint sau khi phiên bản chứa endpoint đã được triển khai. Không dùng kết quả này làm bằng chứng backup; đây chỉ là bước kiểm tra tương thích.
 
 
