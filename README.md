@@ -27,6 +27,7 @@ App xem và sửa gia phả dòng họ. Mật khẩu được lưu dưới dạn
 - Mật khẩu xem không còn được lưu trong localStorage.
 - Bản cache offline được mã hoá bằng AES-GCM; khoá được dẫn xuất từ mật khẩu người dùng qua PBKDF2-SHA-256. Khi mở app, người dùng phải nhập mật khẩu; nếu không có mạng, app thử giải mã cache cục bộ.
 - Cache phiên bản cũ chưa mã hoá sẽ bị loại bỏ khi nâng cấp. Sau lần đăng nhập online thành công, cache mới được tạo ở dạng mã hoá.
+- Cache offline chỉ chứa phiên bản đã được máy chủ xác nhận lưu thành công. Các chỉnh sửa đang chờ đồng bộ không được ghi đè lên cache này; nếu đóng tab trước khi lưu xong, thay đổi chưa xác nhận có thể mất và cần thực hiện lại.
 - Xoá dữ liệu trình duyệt hoặc dùng Cài đặt → Khoá và xoá dữ liệu trên máy này để xoá cache.
 - Mã hoá cache giúp giảm rủi ro khi dữ liệu localStorage bị đọc trực tiếp, nhưng không thay thế bảo mật thiết bị, khoá màn hình hay bảo vệ trình duyệt đang mở.
 
