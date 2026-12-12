@@ -298,6 +298,7 @@
     if (state.edit && state.saving) { t = 'Đang lưu…'; c += ' edit'; }
     else if (state.edit && state.dirty) { t = 'Chưa lưu ↻'; c += ' warn'; }
     else if (state.edit) { t = 'Đang sửa'; c += ' edit'; }
+    else if (state.dirty) { t = 'Có thay đổi chưa lưu — hãy xuất file'; c += ' warn'; }
     else if (state.offline) { t = 'Bản đã lưu trên máy'; c += ' warn'; }
     else if (state.loaded) t = 'Chỉ xem';
     b.textContent = state.locked ? '' : t; b.className = c;
