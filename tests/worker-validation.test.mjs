@@ -211,6 +211,34 @@ function createMemoryStorage() {
   };
 }
 
+test('backup snapshot lease can be renewed only by its active token', async () => {
+  const storage = createMemoryStorage();
+  const record = { version: 4, updatedAt: 456, tree: { roots: [root('p1')], people: [person('p1')] } };
+  const object = new GiaPhaStorage({ storage, blockConcurrencyWhile: fn => fn() }, {
+    GP_KV: { get: async () => JSON.stringify(record) }
+  });
+  await object.ready;
+  const token = 'backup-token-renew-123456789';
+  const lock = await object.fetch(new Request('https://storage/backup/lock', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+  }));
+  assert.equal(lock.status, 200);
+  const originalExpiry = storage.values.get('backupLock').expiresAt;
+
+  const denied = await object.fetch(new Request('https://storage/backup/renew', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: 'wrong-backup-token-123456789' })
+  }));
+  assert.equal(denied.status, 409);
+
+  const renewed = await object.fetch(new Request('https://storage/backup/renew', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+  }));
+  assert.equal(renewed.status, 200);
+  assert.equal((await renewed.json()).renewed, true);
+  assert.ok(storage.values.get('backupLock').expiresAt >= originalExpiry);
+});
+
 test('backup snapshot lock pauses writes and can be released', async () => {
   const storage = createMemoryStorage();
   const record = { version: 4, updatedAt: 456, tree: { roots: [root('p1')], people: [person('p1')] } };
