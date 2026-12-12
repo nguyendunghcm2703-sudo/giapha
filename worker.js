@@ -1,66 +1,22 @@
-/* Worker cho app Gia phả.
- * - Mật khẩu là 2 SECRET đặt trong Cloudflare (không nằm trong code hay repo):
- *     VIEW_PASSWORD = mật khẩu để XEM gia phả
- *     EDIT_PASSWORD = mật khẩu để SỬA gia phả (cũng xem được)
- * - Dữ liệu gia phả nằm trong KV (binding GP_KV), khoá "tree".
- * - Các đường dẫn /api/* do Worker xử lý; mọi đường dẫn khác trả về file tĩnh của app (binding ASSETS).
- * Mật khẩu gửi qua header X-Password (không đưa lên URL). */
-
+/* Gia phả PWA — API Worker + Durable Object.
+ * KV chỉ là nguồn dữ liệu legacy để migrate đúng một lần.
+ * Durable Object là nguồn dữ liệu chuẩn, tuần tự hoá mọi lần ghi.
+ */
 const enc = new TextEncoder();
-const MAX_BODY = 2 * 1024 * 1024;   // 2 MB
+const MAX_BODY = 2 * 1024 * 1024;
 const MAX_PEOPLE = 5000;
 const MAX_ROOTS = 200;
-const FAIL_LIMIT = 8;               // sai quá số lần này trong 10 phút thì tạm khoá theo địa chỉ IP
-const FAIL_WINDOW = 600;
+const FAIL_LIMIT = 8;
+const FAIL_WINDOW_MS = 10 * 60 * 1000;
+const BACKUP_LOCK_TTL_MS = 5 * 60 * 1000;
 
-const json = (obj, status = 200) =>
-  new Response(JSON.stringify(obj), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
-  });
-
-// So sánh không lộ độ dài hay vị trí ký tự khác nhau (so băm SHA-256 của hai chuỗi)
-async function same(a, b) {
-  const [ha, hb] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(a)),
-    crypto.subtle.digest('SHA-256', enc.encode(b))
-  ]);
-  const x = new Uint8Array(ha), y = new Uint8Array(hb);
-  let d = 0;
-  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
-  return d === 0;
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Trả về { role: 'edit' | 'view' } hoặc { error: Response }
-async function authenticate(request, env) {
-  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD) return { error: json({ error: 'config' }, 503) };
-  if (!env.GP_KV) return { error: json({ error: 'kv' }, 503) };
-  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  const failKey = 'fail:' + ip;
-  let fails = 0;
-  try { fails = parseInt((await env.GP_KV.get(failKey)) || '0', 10) || 0; } catch (e) { /* bỏ qua */ }
-  if (fails >= FAIL_LIMIT) return { error: json({ error: 'locked' }, 429) };
-
-  let pw = request.headers.get('X-Password') || '';
-  try { pw = decodeURIComponent(pw); } catch (e) { /* giữ nguyên */ }
-  if (pw && (await same(pw, env.EDIT_PASSWORD))) return { role: 'edit' };
-  if (pw && (await same(pw, env.VIEW_PASSWORD))) return { role: 'view' };
-
-  await sleep(400); // làm chậm việc đoán mật khẩu
-  try { await env.GP_KV.put(failKey, String(fails + 1), { expirationTtl: FAIL_WINDOW }); } catch (e) { /* hết hạn mức ghi: bỏ qua */ }
-  return { error: json({ error: 'password' }, 401) };
-}
-
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status,
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+});
 const emptyTree = () => ({ roots: [], people: [] });
-async function load(env) {
-  const raw = await env.GP_KV.get('tree');
-  if (!raw) return { version: 0, updatedAt: 0, tree: emptyTree() };
-  try { return JSON.parse(raw); } catch (e) { return { version: 0, updatedAt: 0, tree: emptyTree() }; }
-}
 
-function validTree(t) {
+export function validTree(t) {
   if (!t || !Array.isArray(t.roots) || !Array.isArray(t.people) ||
       t.people.length > MAX_PEOPLE || t.roots.length > MAX_ROOTS) return false;
 
@@ -133,25 +89,256 @@ function validTree(t) {
   return true;
 }
 
+async function same(a, b) {
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b))
+  ]);
+  const x = new Uint8Array(ha), y = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function readBoundedBody(request) {
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_BODY) return { error: 'too_big' };
+  if (!request.body) return { error: 'bad_json' };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY) {
+        await reader.cancel();
+        return { error: 'too_big' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return { body: JSON.parse(new TextDecoder().decode(bytes)) }; }
+  catch { return { error: 'bad_json' }; }
+}
+
+export class GiaPhaStorage {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.ready = ctx.blockConcurrencyWhile(async () => {
+      const existing = await ctx.storage.get('record');
+      if (existing !== undefined) {
+        if (!existing || !Number.isInteger(existing.version) || existing.version < 0 ||
+            !Number.isFinite(existing.updatedAt) || !validTree(existing.tree)) {
+          throw new Error('Stored Durable Object record is invalid');
+        }
+        return;
+      }
+      // Migration one-time KV -> DO. Corrupt legacy data is a hard error:
+      // never silently replace a family tree with an empty tree.
+      if (!env.GP_KV) throw new Error('Missing legacy GP_KV binding');
+      const raw = await env.GP_KV.get('tree');
+      let record = { version: 0, updatedAt: 0, tree: emptyTree() };
+      if (raw !== null) {
+        let parsed;
+        try { parsed = JSON.parse(raw); }
+        catch { throw new Error('Legacy KV tree contains invalid JSON; restore a backup before migration'); }
+        if (!parsed || !Number.isInteger(parsed.version) || parsed.version < 0 ||
+            !Number.isFinite(parsed.updatedAt) || !validTree(parsed.tree)) {
+          throw new Error('Legacy KV tree failed integrity validation; restore a backup before migration');
+        }
+        record = parsed;
+      }
+      await ctx.storage.put('record', record);
+      await ctx.storage.put('migration', { from: 'GP_KV', migratedAt: Date.now() });
+    });
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    if (url.pathname === '/rate/attempt' && request.method === 'POST') {
+      const ip = url.searchParams.get('ip') || 'unknown';
+      const key = 'fail:' + ip;
+      const result = await this.ctx.storage.transaction(async tx => {
+        const item = await tx.get(key);
+        const current = item && Date.now() - item.startedAt < FAIL_WINDOW_MS
+          ? item : { count: 0, startedAt: Date.now() };
+        if (current.count >= FAIL_LIMIT) return { locked: true, fails: current.count };
+        const next = { count: current.count + 1, startedAt: current.startedAt };
+        await tx.put(key, next);
+        return { locked: false, fails: next.count };
+      });
+      return json(result);
+    }
+    if (url.pathname === '/rate/reset' && request.method === 'POST') {
+      const ip = url.searchParams.get('ip') || 'unknown';
+      await this.ctx.storage.delete('fail:' + ip);
+      return json({ ok: true });
+    }
+    if (url.pathname === '/backup/lock' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || typeof body.token !== 'string' || body.token.length < 20 || body.token.length > 100) {
+        return json({ error: 'bad_token' }, 400);
+      }
+      const result = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (currentLock && currentLock.expiresAt > Date.now()) return { busy: true };
+        const record = await tx.get('record');
+        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + BACKUP_LOCK_TTL_MS });
+        return { busy: false, record };
+      });
+      return result.busy ? json({ error: 'backup_in_progress' }, 409) : json({ record: result.record });
+    }
+    if (url.pathname === '/backup/renew' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || typeof body.token !== 'string' || body.token.length < 20 || body.token.length > 100) {
+        return json({ error: 'bad_token' }, 400);
+      }
+      const renewed = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (!currentLock || currentLock.token !== body.token || currentLock.expiresAt <= Date.now()) return false;
+        await tx.put('backupLock', { token: body.token, expiresAt: Date.now() + BACKUP_LOCK_TTL_MS });
+        return true;
+      });
+      return renewed ? json({ renewed: true }) : json({ error: 'backup_lock_lost' }, 409);
+    }
+    if (url.pathname === '/backup/unlock' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      const released = await this.ctx.storage.transaction(async tx => {
+        const currentLock = await tx.get('backupLock');
+        if (!currentLock || currentLock.token !== body?.token) return false;
+        await tx.delete('backupLock');
+        return true;
+      });
+      return json({ released });
+    }
+    if (url.pathname !== '/tree') return json({ error: 'not_found' }, 404);
+
+    if (request.method === 'GET') {
+      const cur = await this.ctx.storage.get('record');
+      if (url.searchParams.get('v') === String(cur.version)) {
+        return json({ version: cur.version, unchanged: true });
+      }
+      return json(cur);
+    }
+    if (request.method === 'PUT') {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'bad_json' }, 400); }
+      if (!body || !Number.isInteger(body.base) || !validTree(body.tree)) {
+        return json({ error: 'bad_data' }, 400);
+      }
+      const result = await this.ctx.storage.transaction(async tx => {
+        const backupLock = await tx.get('backupLock');
+        if (backupLock && backupLock.expiresAt > Date.now()) return { backupLocked: true };
+        const cur = await tx.get('record');
+        if (cur.version !== body.base) {
+          return { conflict: true, version: cur.version, tree: cur.tree };
+        }
+        const next = { version: cur.version + 1, updatedAt: Date.now(), tree: body.tree };
+        await tx.put('record', next);
+        return { version: next.version, updatedAt: next.updatedAt };
+      });
+      if (result.backupLocked) return json({ error: 'backup_in_progress' }, 423);
+      return result.conflict ? json({ error: 'conflict', version: result.version, tree: result.tree }, 409) : json(result);
+    }
+    return json({ error: 'method' }, 405);
+  }
+}
+
+
+/** Isolated login throttling: deliberately has no access to genealogy KV. */
+export class GiaPhaRateLimiter {
+  constructor(ctx) { this.ctx = ctx; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method !== 'POST') return json({ error: 'method' }, 405);
+    const ip = url.searchParams.get('ip') || 'unknown';
+    const key = 'fail:' + ip;
+    if (url.pathname === '/rate/attempt') {
+      const result = await this.ctx.storage.transaction(async tx => {
+        const item = await tx.get(key);
+        const current = item && Date.now() - item.startedAt < FAIL_WINDOW_MS
+          ? item : { count: 0, startedAt: Date.now() };
+        if (current.count >= FAIL_LIMIT) return { locked: true, fails: current.count };
+        const next = { count: current.count + 1, startedAt: current.startedAt };
+        await tx.put(key, next);
+        return { locked: false, fails: next.count };
+      });
+      return json(result);
+    }
+    if (url.pathname === '/rate/reset') {
+      await this.ctx.storage.delete(key);
+      return json({ ok: true });
+    }
+    return json({ error: 'not_found' }, 404);
+  }
+}
+
+async function authenticate(request, env) {
+  if (!env.VIEW_PASSWORD || !env.EDIT_PASSWORD || !env.GP_RATE || !env.GP_KV) {
+    return { error: json({ error: 'config' }, 503) };
+  }
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const rateId = env.GP_RATE.idFromName('giapha-login-rate-v1');
+  const rateStub = env.GP_RATE.get(rateId);
+  let attempt;
+  try {
+    const response = await rateStub.fetch('https://rate/rate/attempt?ip=' + encodeURIComponent(ip), { method: 'POST' });
+    attempt = await response.json();
+  } catch { return { error: json({ error: 'rate_storage' }, 503) }; }
+  if (attempt.locked) return { error: json({ error: 'locked' }, 429) };
+
+  let pw = request.headers.get('X-Password') || '';
+  try { pw = decodeURIComponent(pw); } catch { /* keep raw value */ }
+  const edit = pw && await same(pw, env.EDIT_PASSWORD);
+  const view = !edit && pw && await same(pw, env.VIEW_PASSWORD);
+  if (!edit && !view) {
+    await sleep(350);
+    return { error: json({ error: 'password' }, 401) };
+  }
+
+  // Only authenticated requests may initialize the migration-capable storage DO.
+  let stub;
+  try {
+    const id = env.GP_DO.idFromName('giapha-global-v1');
+    stub = env.GP_DO.get(id);
+    await rateStub.fetch('https://rate/rate/reset?ip=' + encodeURIComponent(ip), { method: 'POST' });
+  } catch { return { error: json({ error: 'storage' }, 503) }; }
+  return { role: edit ? 'edit' : 'view', stub };
+}
+
 
 async function handleTreeDiagnostics(request, env) {
-  // Temporary read-only route. It intentionally bypasses authenticate(), which writes KV rate-limit counters.
+  // Read-only endpoint: deliberately does not call GP_DO or write to KV.
   if (request.method !== 'GET') return json({ error: 'method' }, 405);
   if (!env.DIAGNOSTICS_TOKEN || !env.GP_KV) return json({ error: 'config' }, 503);
 
-  let token = request.headers.get('X-Diagnostics-Token') || '';
-  try { token = decodeURIComponent(token); } catch (e) { /* keep raw value */ }
-  if (!token || !(await same(token, env.DIAGNOSTICS_TOKEN))) {
+  let password = request.headers.get('X-Diagnostics-Token') || '';
+  try { password = decodeURIComponent(password); } catch { /* keep raw value */ }
+  if (!password || !(await same(password, env.DIAGNOSTICS_TOKEN))) {
     await sleep(400);
     return json({ error: 'password' }, 401);
   }
 
   const raw = await env.GP_KV.get('tree');
-  if (!raw) {
+  if (raw === null) {
     return json({
       readOnly: true, source: 'GP_KV', recordFound: false, jsonValid: true,
-      treeShapeValid: true, recordMetadataValid: true, migrationReady: true,
-      version: 0, updatedAt: 0, peopleCount: 0, rootsCount: 0, validator: 'pass'
+      treeShapeValid: false, recordMetadataValid: false, migrationReady: false,
+      version: null, updatedAt: null, peopleCount: null, rootsCount: null,
+      validator: 'not_run', reason: 'missing_record'
     });
   }
 
@@ -188,42 +375,84 @@ async function handleTreeDiagnostics(request, env) {
 async function handleApi(request, env, url) {
   const path = url.pathname;
   if (path === '/api/diagnostics/tree') return handleTreeDiagnostics(request, env);
-  if (path !== '/api/tree' && path !== '/api/auth') return json({ error: 'not_found' }, 404);
+  const isBackup = path === '/api/admin/backup-to-kv';
+  if (path !== '/api/tree' && path !== '/api/auth' && !isBackup) return json({ error: 'not_found' }, 404);
+  if ((path === '/api/auth' || isBackup) && request.method !== 'POST') return json({ error: 'method' }, 405);
+  if (path === '/api/tree' && !['GET', 'PUT'].includes(request.method)) return json({ error: 'method' }, 405);
   const auth = await authenticate(request, env);
   if (auth.error) return auth.error;
-
-  if (path === '/api/auth') {
-    if (request.method !== 'POST') return json({ error: 'method' }, 405);
-    return json({ role: auth.role });
-  }
-
-  if (request.method === 'GET') {
-    const cur = await load(env);
-    if (url.searchParams.get('v') === String(cur.version)) return json({ version: cur.version, role: auth.role, unchanged: true });
-    return json({ version: cur.version, role: auth.role, updatedAt: cur.updatedAt, tree: cur.tree });
-  }
-
-  if (request.method === 'PUT') {
+  if (path === '/api/auth') return json({ role: auth.role });
+  if (isBackup) {
     if (auth.role !== 'edit') return json({ error: 'forbidden' }, 403);
-    const len = parseInt(request.headers.get('content-length') || '0', 10);
-    if (len > MAX_BODY) return json({ error: 'too_big' }, 413);
-    let body;
-    try { body = await request.json(); } catch (e) { return json({ error: 'bad_json' }, 400); }
-    if (!body || !validTree(body.tree) || !Number.isInteger(body.base)) return json({ error: 'bad_data' }, 400);
-    const cur = await load(env);
-    if (cur.version !== body.base) return json({ error: 'conflict', version: cur.version, tree: cur.tree }, 409);
-    const next = { version: cur.version + 1, updatedAt: Date.now(), tree: body.tree };
-    await env.GP_KV.put('tree', JSON.stringify(next));
-    return json({ version: next.version, updatedAt: next.updatedAt });
+    const token = crypto.randomUUID();
+    let locked = false;
+    let result;
+    try {
+      const lockResponse = await auth.stub.fetch('https://storage/backup/lock', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+      });
+      const lockData = await lockResponse.json();
+      if (lockResponse.status === 409) return json({ error: 'backup_in_progress' }, 409);
+      if (!lockResponse.ok || !lockData.record) throw new Error('backup_lock_failed');
+      locked = true;
+      const record = lockData.record;
+      if (!Number.isInteger(record.version) || record.version < 0 ||
+          !Number.isFinite(record.updatedAt) || !validTree(record.tree)) {
+        throw new Error('invalid_snapshot');
+      }
+      const serialized = JSON.stringify(record);
+      if (enc.encode(serialized).byteLength > 25 * 1024 * 1024) {
+        throw new Error('snapshot_too_large');
+      }
+      const renewResponse = await auth.stub.fetch('https://storage/backup/renew', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+      });
+      if (!renewResponse.ok) throw new Error('backup_lock_lost');
+      await env.GP_KV.put('tree', serialized);
+      result = json({
+        ok: true, destination: 'GP_KV', source: 'GiaPhaStorage',
+        version: record.version, updatedAt: record.updatedAt,
+        peopleCount: record.tree.people.length, rootsCount: record.tree.roots.length
+      });
+    } catch (error) {
+      result = json({ error: error.message === 'snapshot_too_large' ? 'snapshot_too_large' : 'backup_failed' }, 503);
+    } finally {
+      if (locked) {
+        try {
+          const release = await auth.stub.fetch('https://storage/backup/unlock', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token })
+          });
+          if (!release.ok || !(await release.json()).released) result = json({ error: 'backup_lock_release_failed' }, 503);
+        } catch { result = json({ error: 'backup_lock_release_failed' }, 503); }
+      }
+    }
+    return result;
   }
-  return json({ error: 'method' }, 405);
+  if (request.method === 'GET') {
+    const response = await auth.stub.fetch('https://storage/tree' + url.search);
+    const data = await response.json();
+    return json({ ...data, role: auth.role }, response.status);
+  }
+  if (auth.role !== 'edit') return json({ error: 'forbidden' }, 403);
+  const parsed = await readBoundedBody(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.error === 'too_big' ? 413 : 400);
+  const response = await auth.stub.fetch('https://storage/tree', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(parsed.body)
+  });
+  return new Response(await response.text(), {
+    status: response.status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+  });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
-      try { return await handleApi(request, env, url); } catch (e) { return json({ error: 'server' }, 500); }
+      try { return await handleApi(request, env, url); }
+      catch (error) { return json({ error: 'server' }, 500); }
     }
     return env.ASSETS.fetch(request);
   }

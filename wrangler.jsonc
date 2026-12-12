@@ -2,8 +2,40 @@
   "name": "giapha",
   "main": "worker.js",
   "compatibility_date": "2026-11-14",
-  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS"
+  },
   "kv_namespaces": [
-    { "binding": "GP_KV", "id": "4268eb1e71db4061ad009140c95343d3" }
+    {
+      "binding": "GP_KV",
+      "id": "4268eb1e71db4061ad009140c95343d3"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GP_DO",
+        "class_name": "GiaPhaStorage"
+      },
+      {
+        "name": "GP_RATE",
+        "class_name": "GiaPhaRateLimiter"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "GiaPhaStorage"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "GiaPhaRateLimiter"
+      ]
+    }
   ]
 }

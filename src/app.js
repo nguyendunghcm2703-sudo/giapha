@@ -6,7 +6,8 @@
   if (APP_VERSION.indexOf('__') === 0) APP_VERSION = 'dev';
 
   /* ---------- Hằng số & tiện ích ---------- */
-  var KEY_CACHE = 'gp_cache_v1', KEY_OK = 'gp_ok_v1', KEY_PW = 'gp_pw_v1', KEY_COL = 'gp_col_v1';
+  var KEY_CACHE = 'gp_cache_v2', KEY_COL = 'gp_col_v1', LEGACY_CACHE = 'gp_cache_v1';
+  var cacheWriteSeq = 0;
   var DOW = ['Chủ nhật', 'Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy'];
   var LOTUS = '<svg viewBox="0 0 16 24" aria-hidden="true"><path d="M8 1.2c2.1 2.3 2.9 3.7 2.9 5a2.9 2.9 0 0 1-5.8 0c0-1.3.8-2.7 2.9-5z" fill="#FF9F1C"/><path d="M8 4c1 1.2 1.5 2 1.5 2.7a1.5 1.5 0 0 1-3 0C6.5 6 7 5.2 8 4z" fill="#FFE27A"/><rect x="7.35" y="9.2" width="1.3" height="2.4" rx=".6" fill="#4a2a14"/><rect x="3.3" y="11.4" width="9.4" height="10.2" rx="1.5" fill="#B3262B"/><rect x="4.6" y="12" width="1.6" height="9" rx=".8" fill="#E0545A" opacity=".75"/><rect x="3.3" y="14.4" width="9.4" height="1.3" fill="#F2D685"/><rect x="3.3" y="18.2" width="9.4" height="1.3" fill="#F2D685"/><rect x="1.8" y="21.2" width="12.4" height="2.2" rx=".9" fill="#D9A93B"/></svg>';
 
@@ -151,10 +152,52 @@
   function errText(r) {
     if (r.status === 401) return 'Sai mật khẩu.';
     if (r.status === 429) return 'Nhập sai quá nhiều lần. Hãy thử lại sau khoảng 10 phút.';
-    if (r.status === 503) return 'Máy chủ chưa được cấu hình mật khẩu hoặc KV (xem README).';
+    if (r.status === 503) return 'Máy chủ chưa được cấu hình mật khẩu hoặc kho lưu trữ (xem README).';
     return 'Máy chủ gặp lỗi (' + r.status + '). Hãy thử lại.';
   }
-  function saveCache() { LS.set(KEY_CACHE, { version: state.version, tree: state.tree }); LS.set(KEY_OK, true); }
+  function bytesToB64(bytes) {
+    var binary = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
+  function b64ToBytes(value) {
+    var binary = atob(value), bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function cacheKey(password, salt) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'])
+      .then(function (key) {
+        return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: salt, iterations: 180000, hash: 'SHA-256' },
+          key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      });
+  }
+  function saveCache() {
+    var password = state.viewPw || state.editPw;
+    if (!password || !window.crypto || !crypto.subtle) return Promise.resolve(false);
+    var seq = ++cacheWriteSeq, salt = crypto.getRandomValues(new Uint8Array(16));
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return cacheKey(password, salt).then(function (key) {
+      var plain = new TextEncoder().encode(JSON.stringify({ version: state.version, tree: state.tree }));
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, plain);
+    }).then(function (cipher) {
+      if (seq !== cacheWriteSeq) return false;
+      return LS.set(KEY_CACHE, { v: 2, salt: bytesToB64(salt), iv: bytesToB64(iv), data: bytesToB64(new Uint8Array(cipher)) });
+    }).catch(function () { return false; });
+  }
+  function loadCache(password) {
+    var cached = LS.get(KEY_CACHE, null);
+    if (!cached || cached.v !== 2 || !cached.salt || !cached.iv || !cached.data || !window.crypto || !crypto.subtle) return Promise.resolve(null);
+    try {
+      var salt = b64ToBytes(cached.salt), iv = b64ToBytes(cached.iv), data = b64ToBytes(cached.data);
+      return cacheKey(password, salt).then(function (key) {
+        return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, data);
+      }).then(function (plain) {
+        var value = JSON.parse(new TextDecoder().decode(plain)), tree = value && sanitizeTree(value.tree);
+        return tree ? { version: Number.isInteger(value.version) ? value.version : 0, tree: tree } : null;
+      }).catch(function () { return null; });
+    } catch (e) { return Promise.resolve(null); }
+  }
 
   function applyServer(data) {
     var t = sanitizeTree(data.tree) || emptyTree();
@@ -186,7 +229,7 @@
       if (r.status === 200) {
         state.locked = false; state.offline = false;
         if (!state.viewPw) state.viewPw = pw;
-        if (r.data.role === 'view') LS.set(KEY_PW, pw);
+        
         if (r.data.unchanged) { if (manual) toast('Đã là bản mới nhất'); }
         else { applyServer(r.data); if (manual) toast('Đã cập nhật'); }
         render();
@@ -200,11 +243,13 @@
     });
   }
   function lockOut() {
-    state.viewPw = null; state.edit = false; state.editPw = null; LS.del(KEY_PW);
+    state.viewPw = null; state.edit = false; state.editPw = null;
     state.locked = true; render();
   }
 
-  function persistTree() { state.rev++; state.dirty = true; saveCache(); push(); }
+  // Không ghi thay đổi chưa được máy chủ xác nhận vào cache offline.
+  // Nếu tab đóng khi chưa lưu, cache vẫn giữ bản đồng bộ gần nhất thay vì giả làm bản mới nhất.
+  function persistTree() { state.rev++; state.dirty = true; push(); }
   function push() {
     if (!state.edit || !state.editPw || !state.dirty) return;
     if (state.saving) return;
@@ -213,20 +258,30 @@
     api('PUT', '/api/tree', state.editPw, { base: state.version, tree: state.tree }).then(function (r) {
       state.saving = false;
       if (r.status === 200) {
-        state.version = r.data.version; state.offline = false; saveCache();
+        state.version = r.data.version; state.offline = false;
         state.dirty = state.rev !== rev;
-        updateStatus();
         if (state.dirty) push();
+        else saveCache(); // chỉ cache bản đã được máy chủ xác nhận
         return;
       }
       if (r.status === 409) {
-        applyServer(r.data); state.dirty = false; state.tsel = null;
-        toast('Gia phả vừa được cập nhật ở nơi khác. Đã tải bản mới nhất, hãy làm lại thay đổi vừa rồi.');
+        if (state.rev !== rev) {
+          // Có chỉnh sửa mới hơn phát sinh trong lúc request đang chờ.
+          // Giữ nguyên bản local để người dùng có thể xuất và đối chiếu; không tự ghi đè bản remote.
+          state.version = r.data.version;
+          state.edit = false; state.editPw = null; state.dirty = true;
+          toast('Có xung đột đồng bộ và còn thay đổi mới trên máy này. Hãy xuất file gia phả để giữ lại trước khi tải bản mới nhất.');
+        } else {
+          applyServer(r.data); state.dirty = false; state.tsel = null;
+          toast('Gia phả vừa được cập nhật ở nơi khác. Đã tải bản mới nhất, hãy làm lại thay đổi vừa rồi.');
+        }
         render(); return;
       }
       if (r.status === 401 || r.status === 403) {
-        state.edit = false; state.editPw = null; state.dirty = false;
-        toast('Mật khẩu sửa không còn đúng. Đã tắt chế độ sửa, thay đổi cuối chưa được lưu.');
+        // Không xoá cờ dirty: dữ liệu chưa được máy chủ xác nhận vẫn còn trong bộ nhớ hiện tại.
+        // Tắt quyền sửa nhưng giữ dữ liệu để người dùng xuất file trước khi tải lại.
+        state.edit = false; state.editPw = null;
+        toast('Mật khẩu sửa không còn hợp lệ. Thay đổi chưa lưu vẫn còn trên máy này; hãy xuất file gia phả trước khi tải lại.');
         render(); return;
       }
       toast(r.status === 413 ? 'Dữ liệu quá lớn, không lưu được.' : r.status === 429 ? errText(r) : 'Chưa lưu được lên máy chủ. Bấm “Chưa lưu” để thử lại.');
@@ -243,6 +298,7 @@
     if (state.edit && state.saving) { t = 'Đang lưu…'; c += ' edit'; }
     else if (state.edit && state.dirty) { t = 'Chưa lưu ↻'; c += ' warn'; }
     else if (state.edit) { t = 'Đang sửa'; c += ' edit'; }
+    else if (state.dirty) { t = 'Có thay đổi chưa lưu — hãy xuất file'; c += ' warn'; }
     else if (state.offline) { t = 'Bản đã lưu trên máy'; c += ' warn'; }
     else if (state.loaded) t = 'Chỉ xem';
     b.textContent = state.locked ? '' : t; b.className = c;
@@ -836,11 +892,14 @@
     return api('POST', '/api/auth', pw).then(function (r) {
       if (r.status !== 200) return errText(r);
       if (r.data.role !== 'edit') return 'Đây là mật khẩu xem. Cần nhập mật khẩu sửa.';
-      state.edit = true; state.editPw = pw;
-      toast('Đã bật chế độ sửa');
-      render();
-      fetchTree(pw, false); // lấy bản mới nhất để lưu không bị lệch phiên bản
-      return null;
+      // Đồng bộ bản mới nhất trước khi bật quyền sửa để không ghi đè cache cũ.
+      return fetchTree(pw, false).then(function (msg) {
+        if (msg) return msg;
+        state.edit = true; state.editPw = pw;
+        toast('Đã bật chế độ sửa');
+        render();
+        return null;
+      });
     }).catch(function () { return 'Không kết nối được máy chủ.'; });
   }
   function disableEdit() {
@@ -862,14 +921,29 @@
       '<label class="set-line sw"><span>Chế độ sửa</span><input type="checkbox" data-set="edit"' + (e ? ' checked' : '') + '></label>' +
       '<p class="note">Cần mật khẩu sửa. Mọi thay đổi được lưu lên máy chủ ngay, người khác mở app sẽ thấy sau khi cập nhật.</p>' +
       (e ? '<div class="btns"><button class="btn danger" data-act="wipe">Xoá toàn bộ gia phả</button></div>' : '') + '</section>';
-    html += '<section class="card"><h2>Sao lưu</h2><div class="btns"><button class="btn" data-act="export">Xuất file JSON</button>' + (e ? '<button class="btn" data-act="import">Nhập từ file</button>' : '') + '</div>' +
-      '<p class="note">File xuất ra không được mã hoá. Hãy giữ riêng tư, đừng đưa lên GitHub hay nơi công khai. Nhập file được cả bản sao lưu từ Lịch Việt.</p></section>';
+    html += '<section class="card"><h2>Sao lưu</h2><div class="btns"><button class="btn" data-act="export">Xuất file JSON</button>' + (e ? '<button class="btn" data-act="import">Nhập từ file</button><button class="btn" data-act="backupKv">Cập nhật bản sao lưu rollback</button>' : '') + '</div>' +
+      '<p class="note">File xuất ra không được mã hoá. Hãy giữ riêng tư, đừng đưa lên GitHub hay nơi công khai. Nhập file được cả bản sao lưu từ Lịch Việt. Bản sao lưu rollback trên máy chủ chỉ dành cho người có quyền sửa; thao tác sẽ tạm khoá ghi trong thời gian chụp snapshot.</p></section>';
     html += '<section class="card"><h2>Thiết bị này</h2><div class="btns"><button class="btn danger" data-act="forget">Khoá và xoá dữ liệu trên máy này</button></div>' +
       '<p class="note">Xoá bản lưu và mật khẩu đã nhớ trên máy này. Lần sau phải nhập lại mật khẩu. Dữ liệu trên máy chủ không bị ảnh hưởng.</p></section>';
     html += '<section class="card"><h2>Ứng dụng</h2><div class="set-line"><span>Phiên bản</span><span>' + esc(APP_VERSION) + '</span></div>' +
       '<div class="btns"><button class="btn" data-act="checkApp">Kiểm tra bản mới</button>' + (state.installEvt ? '<button class="btn primary" data-act="install">Cài lên màn hình chính</button>' : '') + '</div></section>';
     $('#view').innerHTML = html;
   }
+  function backupKvSnapshot() {
+    if (needEdit()) return;
+    if (state.dirty || state.saving) { toast('Hãy lưu hết thay đổi trước khi tạo snapshot.'); return; }
+    if (!confirm('Tạo snapshot rollback mới nhất trên máy chủ? Trong vài giây, các thiết bị sẽ tạm thời không thể lưu thay đổi.')) return;
+    api('POST', '/api/admin/backup-to-kv', state.editPw).then(function (r) {
+      if (r.status === 200 && r.data.ok) {
+        toast('Đã cập nhật snapshot rollback — phiên bản ' + r.data.version);
+      } else if (r.status === 409 || r.status === 423) {
+        toast('Đang có thao tác sao lưu khác. Hãy thử lại sau.');
+      } else {
+        toast('Không tạo được snapshot. Hãy thử lại khi mạng ổn định.');
+      }
+    }).catch(function () { toast('Không kết nối được máy chủ để tạo snapshot.'); });
+  }
+
   function exportData() {
     var obj = { app: 'giapha', exportedAt: new Date().toISOString(), tree: state.tree };
     var blob = new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' });
@@ -901,7 +975,8 @@
   }
   function forgetDevice() {
     if (!confirm('Khoá app và xoá dữ liệu gia phả đã lưu trên máy này?')) return;
-    [KEY_CACHE, KEY_OK, KEY_PW, KEY_COL].forEach(LS.del);
+    cacheWriteSeq++; // ngăn tác vụ mã hoá đang chờ ghi cache trở lại sau khi xoá
+    [KEY_CACHE, LEGACY_CACHE, 'gp_ok_v1', 'gp_pw_v1', KEY_COL].forEach(LS.del);
     state.tree = emptyTree(); state.version = 0; state.loaded = false; state.viewPw = null; state.edit = false; state.editPw = null;
     state.dirty = false; state.collapsed = {}; state.seeded = false; state.tsel = null; state.troot = null; state.locked = true; state.tab = 'tree';
     render();
@@ -911,6 +986,7 @@
   function renderLock() {
     $('#view').innerHTML = '<div class="lock"><form class="lock-card" id="lockForm" novalidate autocomplete="off"><div class="seal"><span>Họ</span></div><h1>Thế phả lưu truyền hậu thế</h1><small class="sub">Cội nguồn dòng họ</small><p>Nhập mật khẩu để xem</p>' +
       '<input type="password" name="pw" id="lpw" aria-label="Mật khẩu" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">' +
+      '<p class="note">Nếu không có mạng, mật khẩu này cũng dùng để mở bản sao lưu đã mã hoá trên thiết bị.</p>' +
       '<p class="err" id="lerr" role="alert"></p><button class="btn" type="submit" id="lbtn">Mở</button></form></div>';
     var i = $('#lpw'); if (i) i.focus();
   }
@@ -918,13 +994,22 @@
     var pw = $('#lpw').value, err = $('#lerr'), btn = $('#lbtn');
     if (!pw) { err.textContent = 'Hãy nhập mật khẩu.'; return; }
     btn.disabled = true; err.textContent = 'Đang kiểm tra…';
-    state.loaded = false; // luôn lấy bản đầy đủ khi đăng nhập
+    state.loaded = false;
     api('GET', '/api/tree', pw).then(function (r) {
       if (r.status !== 200) { err.textContent = errText(r); btn.disabled = false; return; }
       state.viewPw = pw; state.locked = false; state.tab = 'tree';
-      if (r.data.role === 'view') LS.set(KEY_PW, pw);
       applyServer(r.data); tvFit = true; render();
-    }).catch(function () { err.textContent = 'Không kết nối được máy chủ.'; btn.disabled = false; });
+    }).catch(function () {
+      loadCache(pw).then(function (cached) {
+        if (!cached) {
+          err.textContent = 'Không có mạng hoặc mật khẩu không mở được bản lưu trên thiết bị.';
+          btn.disabled = false; return;
+        }
+        state.viewPw = pw; state.locked = false; state.tab = 'tree';
+        applyServer({ version: cached.version, tree: cached.tree });
+        state.offline = true; updateStatus(); tvFit = true; render();
+      });
+    });
   }
 
   /* ---------- Điều khiển chung ---------- */
@@ -988,6 +1073,7 @@
       case 'refresh': refresh(true); break;
       case 'retry': push(); break;
       case 'export': exportData(); break;
+      case 'backupKv': backupKvSnapshot(); break;
       case 'import': $('#importFile').click(); break;
       case 'wipe': wipeTree(); break;
       case 'forget': forgetDevice(); break;
@@ -1117,16 +1203,10 @@
 
   /* ---------- Khởi động ---------- */
   (function boot() {
-    var cache = LS.get(KEY_CACHE, null), pw = LS.get(KEY_PW, null);
-    LS.del(KEY_COL); // bản cũ có nhớ trạng thái thu gọn: nay luôn mở ở 3 đời
-    if (cache && LS.get(KEY_OK, false)) {
-      var t = sanitizeTree(cache.tree);
-      if (t) { state.tree = t; state.version = cache.version || 0; state.loaded = true; state.troot = t.roots.length ? t.roots[0].id : null; seedCollapse(); }
-    }
-    state.viewPw = pw;
-    state.locked = !state.loaded && !pw;
+    // Xoá cache và mật khẩu dạng rõ của các phiên bản cũ; từ bản này luôn khoá khi mở app.
+    LS.del(LEGACY_CACHE); LS.del('gp_ok_v1'); LS.del('gp_pw_v1'); LS.del(KEY_COL);
+    state.viewPw = null; state.locked = true;
     render();
-    if (!state.locked) refresh(false);
   })();
   // font chữ có chân tải xong thì đo lại tên trên thẻ (để xuống dòng đúng)
   if (document.fonts && document.fonts.load) {
