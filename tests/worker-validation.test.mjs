@@ -82,6 +82,20 @@ test('fails closed when legacy KV contains corrupt JSON', async () => {
   assert.equal(values.has('record'), false);
 });
 
+test('fails closed when legacy KV key exists but is empty', async () => {
+  const values = new Map();
+  const storage = {
+    get: async key => values.get(key),
+    put: async (key, value) => values.set(key, value),
+    transaction: async fn => fn({ get: async key => values.get(key), put: async (key, value) => values.set(key, value) })
+  };
+  const object = new GiaPhaStorage({ storage, blockConcurrencyWhile: fn => fn() }, {
+    GP_KV: { get: async () => '' }
+  });
+  await assert.rejects(object.ready, /invalid JSON/);
+  assert.equal(values.has('record'), false);
+});
+
 test('rate limiting blocks attempts atomically at the configured threshold', async () => {
   const values = new Map();
   const storage = {
@@ -130,6 +144,24 @@ test('read-only diagnostics validates KV without touching Durable Objects or wri
   assert.equal(reads, 1);
   assert.equal(writes, 0);
   assert.equal(doAccesses, 0);
+});
+
+test('read-only diagnostics marks missing and empty KV records as not migration-ready', async () => {
+  for (const [raw, reason] of [[null, 'missing_record'], ['', 'invalid_json']]) {
+    const env = {
+      DIAGNOSTICS_TOKEN: 'test-diagnostics-token',
+      GP_KV: { get: async () => raw }
+    };
+    const response = await worker.default.fetch(new Request('https://example.test/api/diagnostics/tree', {
+      headers: { 'X-Diagnostics-Token': 'test-diagnostics-token' }
+    }), env);
+    const result = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(result.recordFound, raw !== null);
+    assert.equal(result.migrationReady, false);
+    assert.equal(result.reason, reason);
+    assert.equal('tree' in result, false);
+  }
 });
 
 test('read-only diagnostics rejects invalid KV data without exposing its contents', async () => {
